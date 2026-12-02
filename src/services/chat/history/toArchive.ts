@@ -253,7 +253,8 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
   return {
     id: session.id,
     title: session.title || null,
-    pinned: false,
+    pinned: session.pinned ?? false,
+    ...(session.originSessionId ? { ds_api_chat_origin_v1: { origin_session_id: session.originSessionId } } : {}),
     // 格式要求非空；空会话没有消息可指向，写 0。
     current_message_id: current ? id(current) : 0,
     inserted_at: iso(session.createdAt),
@@ -265,7 +266,7 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
 export const toIndexEntry = (file: SessionFile): SessionIndexEntry => ({
   id: file.id,
   title: file.title,
-  pinned: false,
+  pinned: file.pinned,
   message_count: file.messages.length,
   inserted_at: file.inserted_at,
   updated_at: file.updated_at,

@@ -1,5 +1,6 @@
 import { Inflate } from 'fflate'
 import { throwIfAborted } from '../../../utils/abort.js'
+import { isArchiveFilePath } from './paths.js'
 
 const READ_CHUNK_BYTES = 256 * 1024
 // 控制每轮同步解压的工作量；输出交给调用方保存后才继续读取。
@@ -121,11 +122,7 @@ const decodePath = (bytes: Uint8Array, flags: number) => {
   } catch {
     return invalid()
   }
-  if (!path || path.includes('\\') || path.includes('\0') || /^[A-Za-z]:/.test(path)) {
-    invalid()
-  }
-  const parts = (path.endsWith('/') ? path.slice(0, -1) : path).split('/')
-  if (parts.some((part) => !part || part === '.' || part === '..')) {
+  if (!isArchiveFilePath(path.endsWith('/') ? path.slice(0, -1) : path)) {
     invalid()
   }
   return path
@@ -150,9 +147,16 @@ const readDirectory = async (
   if (file.size < 22) {
     invalid()
   }
-  const tailStart = Math.max(0, file.size - 22 - 0xffff)
-  const tail = await readBytes(file, tailStart, file.size - tailStart)
-  const tailView = viewOf(tail)
+  let tailStart = file.size - 22
+  let tail = await readBytes(file, tailStart, 22)
+  let tailView = viewOf(tail)
+  // 无 ZIP 注释时不要预读正文；有注释才向前查找末尾记录。
+  if (tailView.getUint32(0, true) !== 0x06054b50 || tailView.getUint16(20, true) !== 0) {
+    tailStart = Math.max(0, tailStart - 0xffff)
+    tail = await readBytes(file, tailStart, file.size - tailStart)
+    tailView = viewOf(tail)
+  }
+  throwIfAborted(signal)
   let end = tail.length - 22
   while (
     end >= 0 &&
@@ -322,25 +326,20 @@ export type ArchiveEntry = {
   stream: AsyncIterable<Uint8Array>
 }
 
-/** 按物理顺序枚举；正文（含本地文件头与描述符）可随所属会话读取一次。 */
-const readArchive = async function* (
-  file: File,
-  directory: Awaited<ReturnType<typeof readDirectory>>,
-  signal?: AbortSignal
-): AsyncGenerator<ArchiveEntry> {
-  const read = payloadReader(file, directory.offset, signal)
+const entryCheckpoint = (signal?: AbortSignal) => {
   // 命中窗口时 await 不一定让出事件循环；高压缩比附件也要允许 UI 取消。
   let lastYield = performance.now()
-  const checkpoint = async () => {
+  return async () => {
     if (performance.now() - lastYield >= 24) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
       lastYield = performance.now()
     }
     throwIfAborted(signal)
   }
-  for (const [index, entry] of directory.entries.entries()) {
-    await checkpoint()
-    const boundary = directory.entries[index + 1]?.offset ?? directory.offset
+}
+
+const entryReader = (read: Read, signal?: AbortSignal, checkpoint = entryCheckpoint(signal)) =>
+  (entry: Entry, boundary: number): ArchiveEntry => {
     const stream = async function* (): AsyncGenerator<Uint8Array> {
       const start = await readEntryOffset(read, entry, boundary)
       let written = 0
@@ -388,7 +387,20 @@ const readArchive = async function* (
       await checkDescriptor(read, entry, start + entry.compressedSize, boundary)
       throwIfAborted(signal)
     }
-    const archiveEntry = { path: entry.path, size: entry.size, offset: entry.offset, stream: stream() }
+    return { path: entry.path, size: entry.size, offset: entry.offset, stream: stream() }
+  }
+
+/** 按物理顺序枚举；正文（含本地文件头与描述符）可随所属会话读取一次。 */
+const readArchive = async function* (
+  file: File,
+  directory: Awaited<ReturnType<typeof readDirectory>>,
+  signal?: AbortSignal
+): AsyncGenerator<ArchiveEntry> {
+  const checkpoint = entryCheckpoint(signal)
+  const openEntry = entryReader(payloadReader(file, directory.offset, signal), signal, checkpoint)
+  for (const [index, entry] of directory.entries.entries()) {
+    await checkpoint()
+    const archiveEntry = openEntry(entry, directory.entries[index + 1]?.offset ?? directory.offset)
     if (entry.path.endsWith('/')) {
       await skipEntry(archiveEntry)
     } else {
@@ -405,6 +417,37 @@ export const openArchive = async (file: File, signal?: AbortSignal) => {
     countEntries: (match: (path: string) => boolean) =>
       directory.entries.reduce((count, entry) => count + Number(match(entry.path)), 0),
     entries: readArchive(file, directory, signal),
+  }
+}
+
+/** 随机获取所选条目；每次读取绑定新信号，不预读相邻的正文。 */
+export const openArchiveDirectory = async (file: File, signal?: AbortSignal) => {
+  const directory = await readDirectory(file, signal)
+  const locations = new Map<string, { entry: Entry; boundary: number }>()
+  directory.entries.forEach((entry, index) => {
+    if (!entry.path.endsWith('/')) {
+      locations.set(entry.path, {
+        entry,
+        boundary: directory.entries[index + 1]?.offset ?? directory.offset,
+      })
+    }
+  })
+  return {
+    paths: () => locations.keys(),
+    has: (path: string) => locations.has(path),
+    openEntries: (readSignal?: AbortSignal) => {
+      const read: Read = async (start, length) => {
+        throwIfAborted(readSignal)
+        const bytes = await readBytes(file, start, length)
+        throwIfAborted(readSignal)
+        return bytes
+      }
+      const openEntry = entryReader(read, readSignal)
+      return (path: string) => {
+        const location = locations.get(path)
+        return location && openEntry(location.entry, location.boundary)
+      }
+    },
   }
 }
 

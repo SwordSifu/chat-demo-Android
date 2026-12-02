@@ -1,58 +1,149 @@
 import { throwIfAborted } from '../../utils/abort.js'
 import { formatDate } from '../../utils/format.js'
 import * as db from './db.js'
+import { ArchiveLimitError } from './history/archiveLimit.js'
+import { BackupError } from './history/errors.js'
+import type { ArchiveSelection } from './history/selection.js'
 import { liveRepliesSnapshot, withLiveReply } from './liveReply.js'
-import { replaceHistory, useChatStore } from './store.js'
+import { historyPendingOriginals, initChat, mergeAddedHistory, replaceHistory, useChatStore } from './store.js'
 import type { Session } from './types.js'
 
 export { BackupError } from './history/errors.js'
+export type HistoryPreview = ArchiveSelection
 
-// 导入、导出与全部删除串行处理，避免读取归档时数据被清空或两个替换事务交错。
+// The staging stores are shared across windows on this origin. Preview doesn't need this lock.
 let backupQueue: Promise<unknown> = Promise.resolve()
-
-const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
-  const task = backupQueue.then(run)
+const enqueueBackup = <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+  const task = backupQueue.then(() => {
+    throwIfAborted(signal)
+    const locks = globalThis.navigator?.locks
+    return locks ? locks.request('chat-demo:history', { signal }, run) : run()
+  })
   backupQueue = task.catch(() => {})
   return task
 }
 
-const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
+// SAF writes in small blocks, but the WebView still has to build this download Blob.
+const SELECTED_EXPORT_LIMIT = 128 * 1024 * 1024
 
-/** 导出为历史会话导出格式的 ZIP，可再次导入。 */
-export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
-  enqueueBackup(async () => {
-    // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
+/** Take the requested IDs before loading any cold sessions. Omitting them keeps the full backup path. */
+export const exportHistory = (
+  ids?: ReadonlySet<string>,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<{ name: string; blob: Blob }> => {
+  const selection = ids && new Set(ids)
+  return enqueueBackup(async () => {
+    throwIfAborted(signal)
     const { sessions, sessionCache } = useChatStore.getState()
+    const summaries = selection ? sessions.filter(({ id }) => selection.has(id)) : sessions
+    if (selection && (!selection.size || summaries.length !== selection.size)) {
+      throw new BackupError('historySearchSessionUnavailable')
+    }
     const liveReplies = liveRepliesSnapshot()
+    const pendingOriginals = selection && historyPendingOriginals(selection)
     async function* readSessions(): AsyncGenerator<Session> {
-      for (const summary of sessions) {
+      for (const summary of summaries) {
+        throwIfAborted(signal)
         const session = Object.hasOwn(sessionCache, summary.id)
           ? sessionCache[summary.id]
           : await db.loadSession(summary.id)
         if (!session) {
-          throw new Error(`History session disappeared during export: ${summary.id}`)
+          throw new BackupError('historySearchSessionUnavailable')
         }
-        // 详情读取期间可能重命名，归档标题与开始时的列表保持一致。
-        yield { ...withLiveReply(session, liveReplies.get(summary.id)), ...summary }
+        // Keep the title and pin from the snapshot even if the cold read raced with a later edit.
+        yield { ...withLiveReply(session, liveReplies.get(summary.id)), ...summary, pinned: summary.pinned }
       }
     }
     const { exportArchive } = await import('./history/exportArchive.js')
-    const now = new Date()
-    const blob = await exportArchive(readSessions())
-    return { name: backupFileName(now), blob }
-  })
+    try {
+      const blob = await exportArchive(readSessions(), {
+        signal,
+        maxBytes: selection ? SELECTED_EXPORT_LIMIT : undefined,
+        loadFile: pendingOriginals?.size ? async (id) => await db.loadFile(id) ?? pendingOriginals.get(id) : undefined,
+      })
+      throwIfAborted(signal)
+      const prefix = selection ? 'deepseek_chats' : 'deepseek_data'
+      return { name: `${prefix}-${formatDate(new Date())}.zip`, blob }
+    } catch (error) {
+      if (selection && error instanceof ArchiveLimitError) {
+        throw new BackupError('backupSelectionTooLarge')
+      }
+      throw error
+    }
+  }, signal)
+}
 
-/**
- * 确认覆盖后调用：先检查 ZIP 格式与版本，校验失败时保留正在生成的回答；
- * 通过后从 ZIP 流式写入暂存，成功才替换原有会话与图片原件。返回导入的会话数。
- */
 export type ImportProgress =
   | { phase: 'checking' | 'saving' }
   | { phase: 'reading'; completed: number; total: number; sessionsCompleted: number; sessionsTotal: number }
 
+type ImportOptions = { signal?: AbortSignal; onProgress?: (progress: ImportProgress) => void }
+
+export const previewHistory = async (file: File, signal?: AbortSignal): Promise<HistoryPreview> => {
+  const { prepareArchiveSelection } = await import('./history/selection.js')
+  try {
+    return await prepareArchiveSelection(file, signal)
+  } catch (error) {
+    if (error instanceof ArchiveLimitError) {
+      throw new BackupError('backupSelectionTooLarge')
+    }
+    throw error
+  }
+}
+
+export const appendHistory = (
+  preview: HistoryPreview,
+  ids: ReadonlySet<string>,
+  { signal, onProgress }: ImportOptions = {},
+): Promise<{ count: number; latestId: string | null; duplicates: number; conflicts: number; missingOriginals: number }> => {
+  const selection = new Set(ids)
+  onProgress?.({ phase: 'checking' })
+  return enqueueBackup(async () => {
+    throwIfAborted(signal)
+    await initChat()
+    const [{ readArchiveSelection }, { appendArchiveSelection }] = await Promise.all([
+      import('./history/selection.js'), import('./libraryImport.js'),
+    ])
+    let reportedAt = 0
+    const report = (completed: number) => {
+      const now = performance.now()
+      if (completed === 0 || completed === selection.size || now - reportedAt >= 100) {
+        onProgress?.({
+          phase: 'reading', completed, total: selection.size,
+          sessionsCompleted: completed, sessionsTotal: selection.size,
+        })
+        reportedAt = now
+      }
+    }
+    report(0)
+    try {
+      const { added, duplicates, conflicts, missingOriginals } = await appendArchiveSelection(
+        readArchiveSelection(preview, selection, signal),
+        { signal, onItem: report, onCommit: () => onProgress?.({ phase: 'saving' }) },
+      )
+      if (useChatStore.getState().ready) {
+        mergeAddedHistory(added)
+      } else {
+        await initChat()
+      }
+      const latest = added.reduce<(typeof added)[number] | undefined>(
+        (current, item) => !current || item.updatedAt > current.updatedAt ? item : current,
+        undefined,
+      )
+      return { count: added.length, latestId: latest?.id ?? null, duplicates, conflicts, missingOriginals }
+    } catch (error) {
+      if (error instanceof ArchiveLimitError) {
+        throw new BackupError('backupSelectionTooLarge')
+      }
+      throw error
+    }
+  }, signal)
+}
+
+/** The separately confirmed destructive restore keeps the legacy validation and replacement semantics. */
 export const importHistory = (
   file: File,
-  { signal, onProgress }: { signal?: AbortSignal; onProgress?: (progress: ImportProgress) => void } = {}
+  { signal, onProgress }: ImportOptions = {},
 ): Promise<{ count: number; latestId: string | null }> => {
   onProgress?.({ phase: 'checking' })
   return enqueueBackup(async () => {
@@ -62,7 +153,7 @@ export const importHistory = (
     return replaceHistory(() => importArchive(archive, signal, (completed, total, sessionsCompleted, sessionsTotal) => {
       onProgress?.({ phase: 'reading', completed, total, sessionsCompleted, sessionsTotal })
     }), { signal, onCommit: () => onProgress?.({ phase: 'saving' }) })
-  })
+  }, signal)
 }
 
 /** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */

@@ -31,6 +31,8 @@ export type SessionFile = {
   id: string
   title: string | null
   pinned: boolean
+  /** Optional DS API Chat extension for the source session ID; not a fingerprint. */
+  ds_api_chat_origin_v1?: { origin_session_id: string }
   /** 用户当前停留的消息，线性化消息树的唯一依据 */
   current_message_id: number
   inserted_at: Iso8601Utc

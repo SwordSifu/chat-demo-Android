@@ -15,7 +15,7 @@ import type {
 } from '../types.js'
 import { fail } from './errors.js'
 import type { ChatMessage, FileEntry, Fragment, SessionFile } from './format.js'
-import { sessionFilesDir } from './paths.js'
+import { isArchiveFilePath, sessionFilesDir } from './paths.js'
 
 export type LocalSession = {
   session: Session
@@ -35,12 +35,17 @@ const toFile = (file: FileEntry): FileAttachment => ({
   mimeType: '',
 })
 
-const toUser = (message: ChatMessage): UserMessage => ({
+const originalPath = (file: FileEntry) =>
+  file.is_image ? (file.export_path?.normalize('NFC') ?? null) : null
+
+type ConvertFile = (file: FileEntry) => FileAttachment
+
+const toUser = (message: ChatMessage, convertFile: ConvertFile): UserMessage => ({
   id: String(message.id),
   role: 'user',
   createdAt: time(message.inserted_at),
   content: message.fragments.map((item) => (item.type === 'REQUEST' ? item.content : '')).join(''),
-  files: message.fragments.flatMap((item) => (item.type === 'FILE' ? item.files.map(toFile) : [])),
+  files: message.fragments.flatMap((item) => (item.type === 'FILE' ? item.files.map(convertFile) : [])),
 })
 
 /** 归档不带原调用 ID，以消息和片段位置生成稳定 ID，调用与结果共用。 */
@@ -241,7 +246,10 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
  * 按 id 排序还原消息树：父消息的 id 必须更小、角色交替、根为提问。
  * current_message_id 到根的路径为当前分支；其余节点默认选中 id 最大的子消息。
  */
-const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId'> => {
+const buildTree = (
+  file: SessionFile,
+  convertFile: ConvertFile
+): Pick<Session, 'messages' | 'rootMessageId'> => {
   const sorted = [...file.messages].sort((a, b) => a.id - b.id)
   const byId = new Map<number, Message>()
   const messages = sorted.map((message) => {
@@ -254,7 +262,7 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
     ) {
       fail('backupInvalidBranches')
     }
-    const local = message.role === 'USER' ? toUser(message) : toAssistant(message)
+    const local = message.role === 'USER' ? toUser(message, convertFile) : toAssistant(message)
     local.parentId = parent ? parent.id : null
     if (parent) {
       parent.selectedChildId = local.id
@@ -277,33 +285,26 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
 }
 
 /** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的图片。 */
-export const toLocalSession = (file: SessionFile): LocalSession => {
-  const session: Session = {
-    id: file.id,
-    // 空标题按「新对话」显示，导出时还原为 null。
-    title: file.title ?? '',
-    createdAt: time(file.inserted_at),
-    updatedAt: time(file.updated_at),
-    ...buildTree(file),
-  }
+export const toLocalSession = (
+  file: SessionFile,
+  mapAttachment?: (attachment: FileAttachment, path: string | null) => FileAttachment
+): LocalSession => {
   const images = new Map<string, string>()
+  const originalsDir = sessionFilesDir(file.id).normalize('NFC')
   for (const message of file.messages) {
     for (const item of message.fragments) {
       if (item.type !== 'FILE') {
         continue
       }
       for (const entry of item.files) {
-        if (!entry.is_image) {
-          continue
-        }
-        // 读取端把条目名规范为 NFC，引用也按同样规则比较。
-        const path = entry.export_path?.normalize('NFC')
-        if (path === undefined) {
+        const path = originalPath(entry)
+        if (path === null) {
           continue
         }
         // 图片只能在本会话目录下，同一条目不能对应不同文件。
         if (
-          !path.startsWith(sessionFilesDir(file.id)) ||
+          !path.startsWith(originalsDir) ||
+          !isArchiveFilePath(path) ||
           (images.get(path) ?? entry.id) !== entry.id
         ) {
           fail('backupInvalidFiles')
@@ -311,6 +312,20 @@ export const toLocalSession = (file: SessionFile): LocalSession => {
         images.set(path, entry.id)
       }
     }
+  }
+  const convertFile: ConvertFile = mapAttachment
+    ? (entry) => mapAttachment(toFile(entry), originalPath(entry))
+    : toFile
+  const origin = file.ds_api_chat_origin_v1
+  const session: Session = {
+    id: file.id,
+    // 空标题按「新对话」显示，导出时还原为 null。
+    title: file.title ?? '',
+    createdAt: time(file.inserted_at),
+    updatedAt: time(file.updated_at),
+    ...(file.pinned ? { pinned: true } : {}),
+    ...(origin ? { originSessionId: origin.origin_session_id } : {}),
+    ...buildTree(file, convertFile),
   }
   return { session, images }
 }

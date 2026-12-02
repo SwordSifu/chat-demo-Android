@@ -121,6 +121,18 @@ const unsavedSessions = new Set<string>()
 /** 保存失败时保留原件，重试成功后才释放。 */
 type PendingFile = db.StoredFile & { capturedPhoto?: string }
 const pendingFiles = new Map<string, PendingFile[]>()
+
+/** Selected backup can still save an original whose regular chat write hasn't completed. */
+export const historyPendingOriginals = (ids: ReadonlySet<string>): ReadonlyMap<string, Blob> => {
+  const originals = new Map<string, Blob>()
+  for (const id of ids) {
+    for (const file of pendingFiles.get(id) ?? []) {
+      originals.set(file.id, file.blob)
+    }
+  }
+  return originals
+}
+
 const releasePendingFiles = (files?: PendingFile[]) => {
   files?.forEach(({ capturedPhoto }) => releaseCapturedPhoto(capturedPhoto))
 }
@@ -187,7 +199,9 @@ const updateSession = (id: string, update: (session: Session) => Session) =>
         ? state.sessions
         : sortSessions(
             state.sessions.map((summary) =>
-              summary.id === id ? toSessionSummary(session) : summary
+              summary.id === id
+                ? { ...summary, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt }
+                : summary
             )
           ),
     }
@@ -476,6 +490,33 @@ export const replaceHistory = async (
     } else if (!ready) {
       void initChat()
     }
+  }
+}
+
+/** Append publishes only committed summaries; drafts, active reply and caches stay in place. */
+export const mergeAddedHistory = (added: readonly SessionSummary[]) => {
+  if (added.length) {
+    set((state) => ({ sessions: sortSessions([...state.sessions, ...added]) }))
+  }
+}
+
+/** Pin is independent of the active chat snapshot, so it doesn't dirty a pending message save. */
+export const setSessionPinned = async (id: string, pinned: boolean): Promise<boolean> => {
+  if (get().importingHistory || deletingSessions.has(id)) {
+    return false
+  }
+  const epoch = historyEpoch
+  try {
+    if (!(await db.setSessionPinned(id, pinned)) || epoch !== historyEpoch) {
+      return false
+    }
+    set((state) => ({
+      sessions: state.sessions.map((summary) => summary.id === id ? { ...summary, pinned } : summary),
+    }))
+    return true
+  } catch (error) {
+    db.reportStorageError('pin session')(error)
+    return false
   }
 }
 

@@ -7,8 +7,8 @@ android {
         applicationId 'io.github.swordsifu.dsapichat'
         minSdk 26
         targetSdk 35
-        versionCode 14
-        versionName '1.0.13'
+        versionCode 15
+        versionName '1.1.0-rc.1'
     }
     buildTypes {
         debug { debuggable true }

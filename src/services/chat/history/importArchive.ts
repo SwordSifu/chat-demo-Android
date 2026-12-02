@@ -1,53 +1,12 @@
 import { throwIfAborted } from '../../../utils/abort.js'
 import * as db from '../db.js'
 import type { Session } from '../types.js'
+import { imageType, readJson } from './entryContent.js'
 import { BackupError, fail } from './errors.js'
-import { INDEX_PATH, MANIFEST_PATH, USER_PATH, parseSessionPath } from './paths.js'
+import { INDEX_PATH, MANIFEST_PATH, USER_PATH, parseOriginalOwner, parseSessionPath } from './paths.js'
 import { checkManifest, readSessionFile, readSessionIndex } from './schema.js'
 import { toLocalSession } from './toLocal.js'
 import { ArchiveError, isZipFile, openArchive, readEntry, skipEntry, type ArchiveEntry } from './zipReader.js'
-
-/** 从原件字节补充图片 MIME；无法识别时为空字符串，图片身份仍由归档的 is_image 决定。 */
-const imageType = (bytes: Uint8Array): string => {
-  const startsWith = (...prefix: number[]) => prefix.every((byte, index) => bytes[index] === byte)
-  const header = new TextDecoder('ascii').decode(bytes.subarray(0, 12))
-  if (startsWith(0xff, 0xd8, 0xff)) {
-    return 'image/jpeg'
-  }
-  if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) {
-    return 'image/png'
-  }
-  if (header.startsWith('GIF87a') || header.startsWith('GIF89a')) {
-    return 'image/gif'
-  }
-  if (header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP') {
-    return 'image/webp'
-  }
-  if (startsWith(0x42, 0x4d)) {
-    return 'image/bmp'
-  }
-  if (startsWith(0x49, 0x49, 0x2a, 0) || startsWith(0x4d, 0x4d, 0, 0x2a)) {
-    return 'image/tiff'
-  }
-  if (header.slice(4, 8) === 'ftyp' && ['avif', 'avis'].includes(header.slice(8, 12))) {
-    return 'image/avif'
-  }
-  return ''
-}
-
-const readJson = async (entry: ArchiveEntry): Promise<unknown> => {
-  const decoder = new TextDecoder()
-  let text = ''
-  for await (const chunk of entry.stream) {
-    text += decoder.decode(chunk, { stream: true })
-  }
-  text += decoder.decode()
-  try {
-    return JSON.parse(text)
-  } catch {
-    return fail('backupInvalidJson')
-  }
-}
 
 /** 预检与正式读取绑定同一 File、目录和读取窗口；失败时不打断正在生成的回答。 */
 export const checkArchiveFormat = async (file: File, signal?: AbortSignal) => {
@@ -162,7 +121,7 @@ export const importArchive = async (
       } else if (entry.path === INDEX_PATH && !indexEntry) {
         indexEntry = entry
       } else {
-        const owner = /^chat_sessions\/([^/]+)_files\//.exec(entry.path)?.[1]
+        const owner = parseOriginalOwner(entry.path)
         const group = owner === undefined ? undefined : groups.get(owner)
         if (!group || (!indexEntry && owner !== current)) {
           return fail('backupIncomplete')

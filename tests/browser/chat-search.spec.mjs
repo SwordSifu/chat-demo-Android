@@ -19,7 +19,7 @@ async function chooseImport(page, archive) {
   await showSidebar(page)
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await settings(page).getByRole('tab', { name: '数据管理', exact: true }).click()
-  await page.locator('input[type=file][accept*=".zip"]').setInputFiles({
+  await page.getByTestId('replace-history-input').setInputFiles({
     name: 'search-fixture.zip', mimeType: 'application/zip', buffer: archive,
   })
 }

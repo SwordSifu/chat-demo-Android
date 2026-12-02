@@ -57,9 +57,9 @@ export function historyFixture({ count = 2, turns = 1, picture = false, badIndex
   return Buffer.from(zipSync(files, { level: 1 }))
 }
 
-export async function pickHistoryFixture(page, zip) {
+export async function pickHistoryFixture(page, zip, mode = 'replace') {
   await page.route('**/synthetic-history.zip', (route) => route.fulfill({ body: zip, contentType: 'application/zip' }))
-  await page.locator('input[type=file][accept*=".zip"]').evaluate(async (input) => {
+  await page.getByTestId(`${mode}-history-input`).evaluate(async (input) => {
     const response = await fetch('/synthetic-history.zip')
     const data = new DataTransfer()
     data.items.add(new File([await response.blob()], 'bench.zip', { type: 'application/zip' }))

@@ -674,7 +674,7 @@ test('export ZIP goes through chunked bridge and reimports without ES2023 array 
   expect(Object.keys(files)).toContain('manifest.json')
   expect(Object.values(files).map((bytes) => strFromU8(bytes)).join('\n')).not.toContain('sk-simulated-only')
   expect(Object.values(files).map((bytes) => strFromU8(bytes)).join('\n')).toContain('这是模拟接口的回答。')
-  await page.locator('input[type=file][accept*=".zip"]').setInputFiles({ name: 'roundtrip.zip', mimeType: 'application/zip', buffer: zip })
+  await page.getByTestId('replace-history-input').setInputFiles({ name: 'roundtrip.zip', mimeType: 'application/zip', buffer: zip })
   await page.getByRole('button', { name: '确认导入', exact: true }).click()
   await expect(page.getByText('已导入 1 个对话', { exact: true })).toBeVisible()
 })
@@ -887,7 +887,7 @@ test('Files API resizes only oversized pixels; preview, save and ZIP keep origin
     expect(Buffer.from(packed[1])).toEqual(bytes)
   }
   // Importing the same ZIP replaces local records; its file IDs must not match stale in-memory uploads.
-  await page.locator('input[type=file][accept*=".zip"]').setInputFiles({ name: 'roundtrip.zip', mimeType: 'application/zip', buffer: zip })
+  await page.getByTestId('replace-history-input').setInputFiles({ name: 'roundtrip.zip', mimeType: 'application/zip', buffer: zip })
   await page.getByRole('button', { name: '确认导入', exact: true }).click()
   await page.getByRole('button', { name: '查看导入的对话', exact: true }).click()
   await send(page, '追问备份恢复后的图片')

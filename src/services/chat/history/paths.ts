@@ -13,6 +13,14 @@ export const sessionFilesDir = (sessionId: string) => `chat_sessions/${sessionId
 export const parseSessionPath = (path: string): string | null =>
   /^chat_sessions\/([^/]+)\.json$/.exec(path)?.[1] ?? null
 
+export const parseOriginalOwner = (path: string): string | undefined =>
+  /^chat_sessions\/([^/]+)_files\//.exec(path)?.[1]
+
+/** ZIP uses canonical relative paths, with a trailing slash only for directory entries. */
+export const isArchiveFilePath = (path: string): boolean =>
+  !path.includes('\\') && !path.includes('\0') && !/^[A-Za-z]:/.test(path) &&
+  path.split('/').every((part) => part && part !== '.' && part !== '..')
+
 /** 安全路径片段：路径分隔符映射为 _，空值、. 与 .. 映射为 unnamed */
 const safeName = (name: string) => {
   const result = name.replace(/[/\\]/g, '_')

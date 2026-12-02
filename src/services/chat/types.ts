@@ -12,7 +12,7 @@ import type {
 
 /**
  * 消息附件。id 是本地标识（IndexedDB files 表的主键，原件按它存储，所有引用同一 id 的消息共用一份），
- * 导入的附件沿用导出产物里的文件 ID；本地没有原件的附件只展示文件名，不进入请求。
+ * 追加导入使用新的本地标识；本地没有原件的附件只展示文件名，不进入请求。
  * serverId 是 Files API 返回的 file_id，导入的数据或尚未上传成功的文件为 null，发送前补传。
  */
 export type FileAttachment = {
@@ -121,10 +121,18 @@ export type Session = {
   messages: Message[]
   /** undefined 表示线性消息列表；null 表示空会话。 */
   rootMessageId?: string | null
+  pinned?: boolean
+  /** 首次归档时的会话标识，与追加导入分配的本地 ID 无关。 */
+  originSessionId?: string
+  /** 追加导入原始快照的版本化指纹；本地编辑后仍保留，不写入 ZIP。 */
+  importFingerprint?: string
 }
 
 /** 会话列表元数据；消息只在打开会话时加载。 */
-export type SessionSummary = Pick<Session, 'id' | 'title' | 'createdAt' | 'updatedAt'>
+export type SessionSummary = Pick<
+  Session,
+  'id' | 'title' | 'createdAt' | 'updatedAt' | 'pinned' | 'originSessionId' | 'importFingerprint'
+>
 
 /** 显式提取字段，避免将完整会话的消息带进列表。 */
 export const toSessionSummary = (session: SessionSummary): SessionSummary => ({
@@ -132,4 +140,9 @@ export const toSessionSummary = (session: SessionSummary): SessionSummary => ({
   title: session.title,
   createdAt: session.createdAt,
   updatedAt: session.updatedAt,
+  ...(session.pinned === undefined ? {} : { pinned: session.pinned }),
+  ...(session.originSessionId === undefined ? {} : { originSessionId: session.originSessionId }),
+  ...(session.importFingerprint === undefined
+    ? {}
+    : { importFingerprint: session.importFingerprint }),
 })

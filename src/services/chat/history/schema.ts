@@ -245,7 +245,7 @@ export const readSessionIndex: Read<SessionIndexEntry[]> = list((value) => {
   return {
     id: sessionId(item.id),
     title: nullable(string)(item.title),
-    pinned: false,
+    pinned: item.pinned === undefined ? false : boolean(item.pinned),
     message_count: count(item.message_count),
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),
@@ -254,10 +254,15 @@ export const readSessionIndex: Read<SessionIndexEntry[]> = list((value) => {
 
 export const readSessionFile: Read<SessionFile> = (value) => {
   const item = record(value)
+  const origin = item.ds_api_chat_origin_v1
+  const originId = origin && typeof origin === 'object' && 'origin_session_id' in origin
+    ? origin.origin_session_id
+    : undefined
   return {
     id: sessionId(item.id),
     title: nullable(string)(item.title),
-    pinned: false,
+    pinned: item.pinned === undefined ? false : boolean(item.pinned),
+    ...(typeof originId === 'string' && originId ? { ds_api_chat_origin_v1: { origin_session_id: originId } } : {}),
     current_message_id: count(item.current_message_id),
     inserted_at: time(item.inserted_at),
     updated_at: time(item.updated_at),

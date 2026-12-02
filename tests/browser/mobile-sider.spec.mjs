@@ -125,6 +125,11 @@ test('history scroll and text fields keep touch; swiping a row does not select i
 
   const row = conversations(page).getByText('手势样本 3', { exact: true })
   const top = (await row.boundingBox()).y
+  const scroll = await conversations(page).evaluateHandle((drawer) => ({
+    ended: new Promise((resolve) => drawer.addEventListener('scrollend', () => resolve(true), {
+      capture: true, once: true,
+    })),
+  }))
   await touch.start(130, 550)
   await touch.move(126, 435)
   await touch.move(123, 312)
@@ -132,11 +137,11 @@ test('history scroll and text fields keep touch; swiping a row does not select i
   await expect.poll(async () => (await row.boundingBox()).y).toBeLessThan(top - 80)
   await expect(conversations(page)).toBeVisible()
 
-  const visibleRow = conversations(page).getByText(/^手势样本 /).filter({ visible: true })
-  // Pick a row through hit testing after native kinetic scrolling, not the first DOM row.
-  const title = await page.evaluate(() => document.elementFromPoint(166, 350)?.closest('#mobile-sider') != null)
-  expect(title).toBe(true)
-  expect(await visibleRow.count()).toBe(40)
+  // A touch during the native fling can be consumed by Chromium to stop scrolling.
+  await scroll.evaluate(({ ended }) => ended)
+  await scroll.dispose()
+  const title = await page.evaluate(() => document.elementFromPoint(166, 350)?.closest('#mobile-sider button')?.textContent)
+  expect(title).toMatch(/^手势样本 /)
   await touch.start(166, 350)
   await touch.move(40, 352)
   await touch.end()

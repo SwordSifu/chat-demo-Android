@@ -27,6 +27,12 @@ chat_sessions/{session_id}_files/{file_id}_{file_name}  全部图片原件
 
 导入时一次性转换为正式消息，正文、思考用时、模板标识、工具结果与阅读链接签名都保存在本地消息字段中，不保留原始消息副本。展示、请求与导出统一读取这份消息。只支持当前数据格式，不提供旧数据库迁移。
 
+### 选择导入
+
+预览只打开 ZIP 目录、manifest 与会话索引，不解压会话正文或附件。确认后复用同一文件与目录，只读取所选会话的完整消息树及其引用的图片原件，校验路径归属、大小和 CRC；未选正文损坏不影响本次导入。每个会话内，原 FILE ID 相同但原件路径不同的引用保留为不同附件；没有原件的图片或非图片不会借用同 ID 的原图。
+
+选择读取上限：manifest 1 MiB、索引 16 MiB、单个会话 JSON 64 MiB、单个原件 128 MiB；本次读取实际解压内容（含 manifest 和索引）合计不超过 512 MiB。
+
 ## 展示与上下文
 
 - 展示提问、正文、思考、附件，以及搜索、打开网页、页内查找步骤。搜索状态和查找词存在时用于展示；`READ_LINK` 有合法 URL 时展示链接与标题，仅含签名的记录用于请求上下文。展示链接仅接受 HTTP / HTTPS。
@@ -46,7 +52,9 @@ chat_sessions/{session_id}_files/{file_id}_{file_name}  全部图片原件
 
 导出开始时保留列表和已加载会话的内存快照，未打开的会话再逐条从 IndexedDB 读取，不写入界面详情缓存。读取期间会话被删除而无法取得内容时，整次导出失败；导出标题采用开始时的列表快照。
 
-归档不保存 API Key 或应用设置，也不能完整恢复本地运行状态：正文引用角标、非图片附件原件、模型、思考签名、原工具调用 ID、结构化错误信息（类型、状态码及重试操作等）、用量明细、非当前分支的选择，以及 `latestReminder` 快照不会保留。新提问的快照按当前设置生成。
+会话 JSON 与索引都保留置顶状态；旧归档缺省视为未置顶。会话 JSON 可带 `ds_api_chat_origin_v1.origin_session_id` 以保留原始会话 ID，不保存或采信外部指纹。有可用用量和费率快照的回复保存到 `ds_api_chat_usage_v1`；其他旧记录仍可保留累计上下文 token。
+
+归档不保存 API Key 或应用设置，也不能完整恢复本地运行状态：正文引用角标、非图片附件原件、所用模型的运行状态、思考签名、原工具调用 ID、结构化错误信息（类型、状态码及重试操作等）、非当前分支的选择，以及 `latestReminder` 快照不会保留。新提问的快照按当前设置生成。
 
 ## 模块与 ZIP 支持
 
@@ -55,7 +63,8 @@ chat_sessions/{session_id}_files/{file_id}_{file_name}  全部图片原件
 | [format.ts](./format.ts)、[schema.ts](./schema.ts)                             | 归档类型与字段校验             |
 | [toLocal.ts](./toLocal.ts)、[toArchive.ts](./toArchive.ts)                     | 归档与本地消息转换             |
 | [importArchive.ts](./importArchive.ts)、[exportArchive.ts](./exportArchive.ts) | 条目读取、暂存与归档组装       |
+| [selection.ts](./selection.ts)                                                | 索引预览、选择读取与附件映射   |
 | [zipReader.ts](./zipReader.ts)、[zipWriter.ts](./zipWriter.ts)                 | ZIP 读写及路径、大小、CRC 校验 |
 | [../backup.ts](../backup.ts)                                                   | 导入导出入口与串行队列         |
 
-支持单卷 ZIP32 的 STORE / DEFLATE，导出使用 STORE。ZIP64、加密、分卷及非 UTF-8 的非 ASCII 文件名不支持；条目名统一按 NFC 比较。不另设业务大小上限，但受 ZIP32 容量和浏览器资源限制，导出会生成完整下载 Blob。
+支持单卷 ZIP32 的 STORE / DEFLATE，导出使用 STORE。ZIP64、加密、分卷及非 UTF-8 的非 ASCII 文件名不支持；条目名统一按 NFC 比较。选择导出上限 128 MiB，按含目录等开销的成品 ZIP 大小计；原全部导出不设此上限，仍受 ZIP32 和浏览器资源限制。两种导出都生成完整的下载 Blob。

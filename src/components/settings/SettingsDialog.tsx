@@ -1,6 +1,6 @@
 import clsx from 'clsx'
 import { clearWebViewCache, isAndroid, isSaveCancelled, saveBlob } from '../../platform/android.js'
-import { useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { clearDiagnostics, diagnosticArchive, diagnosticsEnabled, setDiagnosticLogging, subscribeDiagnostics } from '../../services/diagnostics.js'
 import {
   IconDarkOutline16,
@@ -13,10 +13,13 @@ import {
   IconUploadOutline14,
 } from '../base/icons.js'
 import {
+  appendHistory,
   BackupError,
   clearHistory,
   exportHistory,
   importHistory,
+  previewHistory,
+  type HistoryPreview,
   type ImportProgress,
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
@@ -33,6 +36,7 @@ import {
   type ThemePreference,
 } from '../../services/settings.js'
 import { useTranslate, type TranslationKey, type TranslationMessage } from '../../i18n/index.js'
+import { formatDate } from '../../utils/format.js'
 import { Button } from '../base/Button.js'
 import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
@@ -74,7 +78,7 @@ const SettingsContent = ({ historyImport }: { historyImport: HistoryImport }) =>
   const apiKeyEditor = useApiKeyEditor()
   const historyDelete = useHistoryDelete()
   const replacingHistory = useChatStore((state) => state.importingHistory)
-  const historyBusy = historyImport.busy || historyImport.file !== null || historyDelete.busy || replacingHistory
+  const historyBusy = historyImport.busy || historyImport.pending !== null || historyDelete.busy || replacingHistory
   const cacheCleanup = useCacheCleanup(historyBusy)
   const dataBusy = historyBusy || cacheCleanup.phase === 'running'
   return (
@@ -85,7 +89,7 @@ const SettingsContent = ({ historyImport }: { historyImport: HistoryImport }) =>
         className={styles.dialog}
         mainClassName={styles.dialogMain}
         onClose={() => {
-          if (!historyImport.file && !historyDelete.busy && cacheCleanup.canClose()) {
+          if (!historyImport.pending && !historyDelete.busy && cacheCleanup.canClose()) {
             historyImport.dismissResult()
             closeSettings()
           }
@@ -120,8 +124,9 @@ const SettingsContent = ({ historyImport }: { historyImport: HistoryImport }) =>
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />
-              <ImportHistory historyImport={historyImport} disabled={dataBusy} />
+              <ImportHistory mode="append" historyImport={historyImport} disabled={dataBusy} />
               <ExportHistory disabled={dataBusy} />
+              <ImportHistory mode="replace" historyImport={historyImport} disabled={dataBusy} />
               <SettingCell
                 label={t('cacheCleanupTitle')}
                 description={t(cacheCleanup.android ? 'cacheCleanupAndroidScope' : 'cacheCleanupBrowserScope')}
@@ -155,7 +160,12 @@ const SettingsContent = ({ historyImport }: { historyImport: HistoryImport }) =>
           )}
         </div>
       </Modal>
-      {historyImport.file ? <ImportConfirm historyImport={historyImport} /> : null}
+      {historyImport.pending?.mode === 'replace' ? (
+        <ReplaceConfirm historyImport={historyImport} returnFocusTo={historyImport.pending.trigger} />
+      ) : historyImport.pending ? (
+        <AppendPreview file={historyImport.pending.file} returnFocusTo={historyImport.pending.trigger}
+          onCancel={historyImport.dismissConfirm} onAppend={historyImport.confirmAppend} />
+      ) : null}
       {historyDelete.opened ? <DeleteAllConfirm historyDelete={historyDelete} /> : null}
       {cacheCleanup.phase !== 'idle' ? <CacheCleanupConfirm cleanup={cacheCleanup} disabled={historyBusy} /> : null}
     </>
@@ -496,19 +506,20 @@ const TtsVoiceSetting = () => {
   )
 }
 
-const ImportConfirm = ({ historyImport }: { historyImport: HistoryImport }) => {
+const ReplaceConfirm = ({ historyImport, returnFocusTo }: { historyImport: HistoryImport; returnFocusTo?: HTMLElement }) => {
   const t = useTranslate()
   return (
     <Modal
       title={t('historyImportConfirmTitle')}
       className={styles.importConfirm}
+      returnFocusTo={returnFocusTo}
       onClose={historyImport.dismissConfirm}
       footer={
         <>
           <Button variant="outlined" size="m" autoFocus onClick={historyImport.dismissConfirm}>
             {t('cancel')}
           </Button>
-          <Button variant="dangerOutlined" size="m" onClick={() => void historyImport.confirm()}>
+          <Button variant="dangerOutlined" size="m" onClick={historyImport.confirmReplace}>
             {t('historyImportConfirm')}
           </Button>
         </>
@@ -519,8 +530,124 @@ const ImportConfirm = ({ historyImport }: { historyImport: HistoryImport }) => {
   )
 }
 
+const PREVIEW_BATCH_SIZE = 100
+
+const AppendPreview = ({ file, returnFocusTo, onCancel, onAppend }: {
+  file: File
+  returnFocusTo?: HTMLElement
+  onCancel: () => void
+  onAppend: (preview: HistoryPreview, ids: ReadonlySet<string>) => void
+}) => {
+  const t = useTranslate()
+  const [preview, setPreview] = useState<HistoryPreview | null>(null)
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
+  const [visibleCount, setVisibleCount] = useState(PREVIEW_BATCH_SIZE)
+  const [error, setError] = useState<Status>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void previewHistory(file, controller.signal).then((archive) => {
+      if (!controller.signal.aborted) {
+        setPreview(archive)
+        setSelected(new Set(archive.sessions.map(({ id }) => id)))
+      }
+    }, (reason) => {
+      if (!controller.signal.aborted) {
+        setError(importErrorStatus(reason))
+      }
+    })
+    return () => controller.abort()
+  }, [file])
+
+  const allSelected = selected.size === preview?.sessions.length
+  return (
+    <Modal
+      title={t('historyAppendImport')}
+      presentation="sheet"
+      className={styles.appendPreview}
+      returnFocusTo={returnFocusTo}
+      onClose={onCancel}
+      footer={
+        <>
+          <Button variant="outlined" size="m" autoFocus onClick={onCancel}>{t('cancel')}</Button>
+          <Button size="m" disabled={!selected.size} onClick={() => {
+            if (preview) {
+              onAppend(preview, selected)
+            }
+          }}>
+            {t('historyAppendConfirm')}
+          </Button>
+        </>
+      }
+    >
+      {error ? (
+        <div className={styles.error} role="alert">
+          {t(error.key, error.reason ? { message: t(error.reason) } : error.params)}
+        </div>
+      ) : !preview ? (
+        <div role="status">{t('historyImportChecking')}</div>
+      ) : !preview.sessions.length ? (
+        <div role="status">{t('historyPreviewEmpty')}</div>
+      ) : (
+        <>
+          <div className={styles.previewActions}>
+            <span role="status">{t('historySelectedCount', { count: selected.size })}</span>
+            <Button variant="outlined" size="s" onClick={() => {
+              setSelected(allSelected ? new Set() : new Set(preview.sessions.map(({ id }) => id)))
+            }}>
+              {t(allSelected ? 'historyDeselectAll' : 'historySelectAll')}
+            </Button>
+          </div>
+          <ul className={styles.previewList}>
+            {preview.sessions.slice(0, visibleCount).map((session) => {
+              const title = session.title || t('untitledChat')
+              const date = formatDate(session.updated_at)
+              return (
+                <li key={session.id}>
+                  <label className={styles.previewRow}>
+                    <input type="checkbox" aria-label={title} checked={selected.has(session.id)}
+                      onChange={(event) => {
+                        const checked = event.currentTarget.checked
+                        setSelected((current) => {
+                          const next = new Set(current)
+                          if (checked) {
+                            next.add(session.id)
+                          } else {
+                            next.delete(session.id)
+                          }
+                          return next
+                        })
+                      }} />
+                    <span className={styles.previewDetail}>
+                      <span className={styles.previewTitle} dir="auto" title={title}>{title}</span>
+                      <span className={styles.description}>
+                        {t('historyPreviewMessageCount', { count: session.message_count })}
+                        {date ? <> · <time dateTime={session.updated_at}>{date}</time></> : null}
+                        {session.pinned ? <> · {t('sessionHistoryPinned')}</> : null}
+                      </span>
+                    </span>
+                  </label>
+                </li>
+              )
+            })}
+            {visibleCount < preview.sessions.length ? (
+              <li className={styles.previewMore}>
+                <Button variant="outlined" size="s" onClick={() => setVisibleCount((count) => count + PREVIEW_BATCH_SIZE)}>
+                  {t('historyPreviewMore')}
+                </Button>
+              </li>
+            ) : null}
+          </ul>
+        </>
+      )}
+    </Modal>
+  )
+}
+
 /** 条目数表示实际读取进度；会话数只计已成功暂存的会话。正式保存不可中止。 */
-const ImportProgressRow = ({ progress, cancelling, cancelImport }: {
+const ImportProgressRow = ({ label, append, progress, cancelling, cancelImport }: {
+  label: string
+  append: boolean
   progress: ImportProgress
   cancelling: boolean
   cancelImport: () => void
@@ -528,19 +655,19 @@ const ImportProgressRow = ({ progress, cancelling, cancelImport }: {
   const t = useTranslate()
   const progressId = useId()
   const reading = progress.phase === 'reading' ? progress : null
+  const sessions = reading ? { completed: reading.sessionsCompleted, total: reading.sessionsTotal } : null
+  const steps = append ? sessions : reading
   const progressText = cancelling
     ? t('historyImportCancelling')
-    : reading
-      ? t('historyImportReading', { completed: reading.completed, total: reading.total })
+    : steps
+      ? t(append ? 'historyImportSessions' : 'historyImportReading', { completed: steps.completed, total: steps.total })
       : t(progress.phase === 'saving' ? 'historyImportSaving' : 'historyImportChecking')
   return (
-    <div className={styles.importProgress} role="group" aria-label={t('historyImport')}>
+    <div className={styles.importProgress} role="group" aria-label={label}>
       <div id={progressId} role="status">{progressText}</div>
-      {reading && !cancelling && (
-        <span>{t('historyImportSessions', { completed: reading.sessionsCompleted, total: reading.sessionsTotal })}</span>
-      )}
-      <progress aria-labelledby={progressId} max={reading?.total}
-        value={cancelling || !reading ? undefined : reading.completed} />
+      {!append && sessions && !cancelling && <span>{t('historyImportSessions', sessions)}</span>}
+      <progress aria-labelledby={progressId} max={steps?.total}
+        value={cancelling ? undefined : steps?.completed} />
       {progress.phase !== 'saving' && (
         <Button variant="outlined" size="m" className={styles.cellButton} disabled={cancelling} onClick={cancelImport}>
           {t('historyImportCancel')}
@@ -602,7 +729,18 @@ const ThemeSetting = () => {
 }
 
 /** `reason` 为失败原因的文案 key，展示时按当前语言翻译后填入 `message` 参数。 */
-type Status = (TranslationMessage & { error?: boolean; reason?: TranslationKey }) | null
+type StatusMessage = TranslationMessage & { error?: boolean; reason?: TranslationKey }
+type Status = StatusMessage | null
+
+const importErrorStatus = (error: unknown): StatusMessage => {
+  if (error instanceof Error && error.name === 'QuotaExceededError') {
+    return { key: 'historyImportQuota', error: true }
+  }
+  if (error instanceof BackupError) {
+    return { key: 'historyImportBackupFailed', reason: error.key, error: true }
+  }
+  return { key: 'historyImportFailed', error: true }
+}
 
 /** 导出失败附带原因：预期的错误用对应文案作原因，其他错误用错误信息。 */
 const errorStatus = (key: TranslationKey, error: unknown): Status => ({
@@ -660,47 +798,63 @@ const SettingCell = ({
   )
 }
 
-/** 选文件后先提示覆盖；确认后检查、读取，进入原子保存前才允许取消。 */
+type ImportMode = 'append' | 'replace'
+type ImportCandidate = { mode: ImportMode; file: File; trigger?: HTMLElement }
+type ImportOutcome = {
+  mode: ImportMode
+  status: StatusMessage
+  notes?: TranslationMessage[]
+  latestId?: string | null
+}
+type ImportOptions = NonNullable<Parameters<typeof importHistory>[1]>
+type ImportResult = Awaited<ReturnType<typeof importHistory> | ReturnType<typeof appendHistory>>
+
 const useHistoryImport = () => {
-  const [file, setFile] = useState<File | null>(null)
-  const [progress, setProgress] = useState<ImportProgress | null>(null)
+  const [pending, setPending] = useState<ImportCandidate | null>(null)
+  const [progress, setProgress] = useState<{ mode: ImportMode; value: ImportProgress } | null>(null)
   const [cancelling, setCancelling] = useState(false)
-  const [status, setStatus] = useState<Status>(null)
-  const [latestId, setLatestId] = useState<string | null>(null)
+  const [result, setResult] = useState<ImportOutcome | null>(null)
   const operation = useRef<{ controller: AbortController; saving: boolean } | null>(null)
 
-  const confirm = async () => {
-    if (!file || operation.current) {
+  const runImport = async (mode: ImportMode, run: (options: ImportOptions) => Promise<ImportResult>) => {
+    if (operation.current) {
       return
     }
     const controller = new AbortController()
     const current = { controller, saving: false }
     operation.current = current
-    setFile(null)
-    setProgress({ phase: 'checking' })
-    setStatus(null)
-    setLatestId(null)
+    setPending(null)
+    setProgress({ mode, value: { phase: 'checking' } })
+    setResult(null)
     try {
-      const { count, latestId } = await importHistory(file, {
+      const imported = await run({
         signal: controller.signal,
-        onProgress: (next) => {
+        onProgress: (value) => {
           // Invalidate cancellation synchronously, before React paints the saving phase.
-          current.saving = next.phase === 'saving'
-          setProgress(next)
+          current.saving = value.phase === 'saving'
+          setProgress({ mode, value })
         },
       })
-      setStatus({ key: count === 1 ? 'historyImportedOne' : 'historyImported', params: { count } })
-      setLatestId(latestId)
-    } catch (error) {
-      if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') {
-        setStatus({ key: 'historyImportCancelled' })
-      } else if (error instanceof Error && error.name === 'QuotaExceededError') {
-        setStatus({ key: 'historyImportQuota', error: true })
-      } else if (error instanceof BackupError) {
-        setStatus({ key: 'historyImportBackupFailed', reason: error.key, error: true })
-      } else {
-        setStatus({ key: 'historyImportFailed', error: true })
+      const { count, latestId } = imported
+      const notes: TranslationMessage[] = []
+      if ('duplicates' in imported) {
+        if (imported.duplicates) {
+          notes.push({ key: 'historyAppendDuplicates', params: { count: imported.duplicates } })
+        }
+        if (imported.conflicts) {
+          notes.push({ key: 'historyAppendConflicts', params: { count: imported.conflicts } })
+        }
+        if (imported.missingOriginals) {
+          notes.push({ key: 'historyAppendMissingOriginals', params: { count: imported.missingOriginals } })
+        }
       }
+      const key = mode === 'append' ? 'historyAppended' : count === 1 ? 'historyImportedOne' : 'historyImported'
+      setResult({ mode, status: { key, params: { count } }, notes, latestId })
+    } catch (error) {
+      const status = controller.signal.aborted && error instanceof Error && error.name === 'AbortError'
+        ? { key: 'historyImportCancelled' } as const
+        : importErrorStatus(error)
+      setResult({ mode, status })
     } finally {
       operation.current = null
       setProgress(null)
@@ -708,29 +862,19 @@ const useHistoryImport = () => {
     }
   }
 
-  const dismissResult = () => {
-    setStatus(null)
-    setLatestId(null)
-  }
-
   return {
-    file,
+    pending,
     busy: progress !== null,
-    dismissResult,
+    dismissResult: () => setResult(null),
     progress,
     cancelling,
-    status,
-    latestId,
-    select: (next: File) => {
+    result,
+    select: (next: ImportCandidate) => {
       if (!operation.current) {
-        setFile(next)
+        setPending((current) => current ?? next)
       }
     },
-    dismissConfirm: () => {
-      if (!operation.current) {
-        setFile(null)
-      }
-    },
+    dismissConfirm: () => setPending(null),
     cancelImport: () => {
       const current = operation.current
       if (current && !current.saving && !current.controller.signal.aborted) {
@@ -738,75 +882,94 @@ const useHistoryImport = () => {
         current.controller.abort()
       }
     },
-    confirm,
+    confirmReplace: () => {
+      if (pending?.mode === 'replace') {
+        void runImport('replace', (options) => importHistory(pending.file, options))
+      }
+    },
+    confirmAppend: (preview: HistoryPreview, ids: ReadonlySet<string>) => {
+      void runImport('append', (options) => appendHistory(preview, ids, options))
+    },
     viewImported: () => {
-      if (latestId !== null && !operation.current) {
-        selectSession(latestId)
-        dismissResult()
+      if (result?.latestId) {
+        selectSession(result.latestId)
+        setResult(null)
         closeSettings()
       }
     },
   }
 }
 
-/** 导入 = 覆盖：用选中文件替换本地全部会话与附件。 */
-const ImportHistory = ({
-  historyImport,
-  disabled,
-}: {
+const ImportHistory = ({ mode, historyImport, disabled }: {
+  mode: ImportMode
   historyImport: HistoryImport
   disabled: boolean
 }) => {
   const t = useTranslate()
   const inputRef = useRef<HTMLInputElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>()
+  const append = mode === 'append'
+  const action = t(append ? 'historyAppendImport' : 'historyRestoreAll')
+  const progressLabel = t(append ? 'historyAppendImport' : 'historyImport')
+  const progress = historyImport.progress?.mode === mode ? historyImport.progress.value : null
+  const result = historyImport.result?.mode === mode ? historyImport.result : null
 
   return (
     <SettingCell
-      className={historyImport.busy ? styles.importing : undefined}
-      label={t('historyImport')}
-      description={t('historyImportDescription')}
-      status={historyImport.status}
-      statusAction={historyImport.latestId !== null ? (
-        <Button
-          variant="outlined"
-          size="m"
-          className={styles.importViewButton}
-          disabled={disabled}
-          onClick={historyImport.viewImported}
-        >
-          {t('historyImportView')}
-        </Button>
+      className={progress ? styles.importing : undefined}
+      label={t(append ? 'historyAppendLabel' : 'historyRestoreLabel')}
+      description={t(append ? 'historyAppendDescription' : 'historyImportDescription')}
+      status={result?.status ?? null}
+      statusAction={result ? (
+        <>
+          {result.notes?.length ? (
+            <div className={styles.description} aria-live="polite">
+              {result.notes.map(({ key, params }) => t(key, params)).join(' · ')}
+            </div>
+          ) : null}
+          {result.latestId ? (
+            <Button variant="outlined" size="m" className={styles.importViewButton} disabled={disabled}
+              onClick={historyImport.viewImported}>
+              {t('historyImportView')}
+            </Button>
+          ) : null}
+        </>
       ) : null}
       action={
         <>
           <Button
-            variant="outlined"
+            variant={append ? 'primary' : 'dangerOutlined'}
             size="m"
             className={clsx(styles.cellButton, styles.uploadButton)}
-            aria-busy={historyImport.busy}
-            aria-label={historyImport.busy ? t('historyImport') : undefined}
+            aria-busy={Boolean(progress)}
+            aria-label={progress ? progressLabel : undefined}
             disabled={disabled}
-            onClick={() => inputRef.current?.click()}
+            onClick={(event) => {
+              triggerRef.current = event.currentTarget
+              inputRef.current?.click()
+            }}
           >
-            {historyImport.busy ? <IconLoadingOutline16 /> : <><IconUploadOutline14 />{t('upload')}</>}
+            {progress ? <IconLoadingOutline16 /> : append ? <IconUploadOutline14 /> : null}
+            {action}
           </Button>
           <input
             ref={inputRef}
+            data-testid={`${mode}-history-input`}
             type="file"
             accept=".zip,application/zip,application/x-zip-compressed"
             hidden
             onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
-              if (file) {
-                historyImport.select(file)
+              if (file && !disabled) {
+                historyImport.select({ mode, file, trigger: triggerRef.current })
               }
             }}
           />
-          {historyImport.progress && (
-            <ImportProgressRow progress={historyImport.progress} cancelling={historyImport.cancelling}
+          {progress ? (
+            <ImportProgressRow label={progressLabel} append={append} progress={progress} cancelling={historyImport.cancelling}
               cancelImport={historyImport.cancelImport} />
-          )}
+          ) : null}
         </>
       }
     />
@@ -828,7 +991,9 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
       await saveBlob(blob, name)
     } catch (error) {
       if (!isSaveCancelled(error)) {
-        setStatus(errorStatus('historyExportFailed', error))
+        setStatus(error instanceof BackupError && error.key === 'backupSelectionTooLarge'
+          ? { key: error.key, error: true }
+          : errorStatus('historyExportFailed', error))
       }
     } finally {
       setBusy(false)

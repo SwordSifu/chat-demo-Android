@@ -477,6 +477,61 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.previewActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.previewList {
+  max-height: min(360px, 45vh);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  list-style: none;
+}
+
+.previewList li + li {
+  border-top: 1px solid var(--dsw-alias-border-l2-darkmode-thin);
+}
+
+.previewMore {
+  padding: 8px 4px;
+  overflow-anchor: none;
+}
+
+.previewRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+.previewRow input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--dsw-alias-brand-primary);
+}
+
+.previewDetail {
+  display: grid;
+  min-width: 0;
+}
+
+.previewTitle {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .importing {
   flex-wrap: wrap;
 }
@@ -527,7 +582,8 @@
 
 @media not all and (min-width: 768px) {
   .importViewButton,
-  .importConfirm button {
+  .importConfirm button,
+  .appendPreview button {
     min-height: 44px;
   }
 }
