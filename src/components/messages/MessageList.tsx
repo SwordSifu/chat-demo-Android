@@ -7,7 +7,9 @@ import {
   useRef,
   useState,
 } from 'react'
+import { useTranslate } from '../../i18n/index.js'
 import { matchesHistorySearchMessage } from '../../services/chat/historySearch.js'
+import { Button } from '../base/Button.js'
 import { showToast } from '../base/toastState.js'
 import { HistorySearchNavigation } from './historySearchNavigation.js'
 import { useIsMobile } from '../../app/viewport.js'
@@ -42,6 +44,9 @@ import styles from './MessageList.module.css'
 
 /** 距底部小于该值时视为在底部，流式内容增长时跟随 */
 const STICKY_THRESHOLD = 40
+const HISTORY_PAGE_SIZE = 50
+const findMessageNode = (root: HTMLElement | null, id: string) =>
+  root?.querySelector<HTMLElement>(`[data-history-message-id="${CSS.escape(id)}"]`)
 const EMPTY_VERSIONS: MessageVersions = { ids: [], index: -1 }
 
 export const MessageList = ({
@@ -53,6 +58,7 @@ export const MessageList = ({
   streaming: boolean
   footer: React.ReactNode
 }) => {
+  const t = useTranslate()
   const isMobile = useIsMobile()
   const historyNavigation = useContext(HistorySearchNavigation)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -64,6 +70,25 @@ export const MessageList = ({
     Object.hasOwn(state.streaming, session.id) ? state.streaming[session.id].replyId : undefined
   )
   const messages = useMemo(() => getVisibleMessages(session), [session])
+  const latestStart = Math.max(0, messages.length - HISTORY_PAGE_SIZE)
+  const [historyWindow, setHistoryWindow] = useState(() => ({ id: session.id, start: latestStart }))
+  // Preserve loaded rows as new answers arrive; reset the window when changing chats.
+  const start = historyWindow.id === session.id
+    ? Math.min(historyWindow.start, latestStart)
+    : latestStart
+  const prependAnchor = useRef<{ sessionId: string; messageId: string; top: number } | null>(null)
+  if (historyWindow.id !== session.id || historyWindow.start !== start) {
+    setHistoryWindow({ id: session.id, start })
+  }
+  const revealEarlier = () => {
+    const first = messages[start]
+    const row = first && findMessageNode(scrollRef.current, first.id)
+    if (row) {
+      prependAnchor.current = { sessionId: session.id, messageId: first.id, top: row.getBoundingClientRect().top }
+    }
+    stickyRef.current = false
+    setHistoryWindow({ id: session.id, start: Math.max(0, start - HISTORY_PAGE_SIZE) })
+  }
   const [previousVersions, setPreviousVersions] = useState(() =>
     buildMessageVersions(session, new Map())
   )
@@ -113,6 +138,19 @@ export const MessageList = ({
     stickyRef.current = true
     scrollToBottom()
   }, [session.id, lastMessageId, scrollToBottom])
+
+  useLayoutEffect(() => {
+    const anchor = prependAnchor.current
+    prependAnchor.current = null
+    const scroll = scrollRef.current
+    if (anchor?.sessionId === session.id && scroll) {
+      const row = findMessageNode(scroll, anchor.messageId)
+      if (row) {
+        scroll.scrollTop += row.getBoundingClientRect().top - anchor.top
+        scrollTopRef.current = scroll.scrollTop
+      }
+    }
+  }, [start, session.id])
 
   useEffect(closeSearchPanel, [session.id, lastMessageId])
 
@@ -169,17 +207,17 @@ export const MessageList = ({
       return
     }
 
-    const message = messages.find(({ id }) => id === target.messageId)
+    const index = messages.findIndex(({ id }) => id === target.messageId)
+    const valid = index >= 0 &&
+      matchesHistorySearchMessage(messages[index], target.query, streamingReplyId)
+    if (valid && index < start) {
+      // Render the match and a little preceding context before locating its DOM anchor.
+      setHistoryWindow({ id: session.id, start: Math.max(0, index - 4) })
+      return
+    }
     const scroll = scrollRef.current
-    const anchor = scroll?.querySelector<HTMLElement>(
-      `[data-history-message-id="${CSS.escape(target.messageId)}"]`
-    )
-    if (
-      message &&
-      scroll &&
-      anchor &&
-      matchesHistorySearchMessage(message, target.query, streamingReplyId)
-    ) {
+    const anchor = valid && findMessageNode(scroll, target.messageId)
+    if (scroll && anchor) {
       stickyRef.current = false
       scroll.scrollTop +=
         anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 12
@@ -188,7 +226,7 @@ export const MessageList = ({
       showToast({ key: 'historySearchMessageUnavailable', type: 'error' })
     }
     historyNavigation.finish(target)
-  }, [historyNavigation, isMobile, messages, session, streamingReplyId])
+  }, [historyNavigation, isMobile, messages, session, start, streamingReplyId])
 
   const lastIndex = messages.length - 1
   const uploadRetryId = getUploadRetryId(messages, streaming)
@@ -197,15 +235,22 @@ export const MessageList = ({
       <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
         <div ref={isMobile ? scrollRef : undefined} className={styles.scroll}>
           <div ref={contentRef} className={styles.column}>
-            {messages.map((message, index) =>
+            {start > 0 ? (
+              <div className={styles.historyLoader}>
+                <Button size="s" variant="outlined" onClick={revealEarlier}>
+                  {t('loadEarlierMessages')}
+                </Button>
+              </div>
+            ) : null}
+            {messages.slice(start).map((message, offset) =>
               message.role === 'user' ? (
                 <UserMessage
                   key={message.id}
                   sessionId={session.id}
                   message={message}
                   retryUploadId={uploadRetryId}
-                  isFirst={index === 0}
-                  isLast={index === lastIndex || index === lastIndex - 1}
+                  isFirst={offset + start === 0}
+                  isLast={offset + start >= lastIndex - 1}
                   busy={streaming}
                   versions={versions.get(message.id) ?? EMPTY_VERSIONS}
                   onSelectVersion={selectVersion}
@@ -215,7 +260,7 @@ export const MessageList = ({
                   key={message.id}
                   sessionId={session.id}
                   message={message}
-                  isLast={index === lastIndex}
+                  isLast={offset + start === lastIndex}
                   streaming={message.id === streamingReplyId}
                   busy={streaming}
                   versions={versions.get(message.id) ?? EMPTY_VERSIONS}

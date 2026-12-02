@@ -562,6 +562,25 @@ for (const count of [20, 200, 1000]) {
   })
 }
 
+test('long chat initial window and loading earlier preserve the visible anchor', async ({ page }) => {
+  await setup(page)
+  await seedLongHistory(page, 1000)
+  const rows = page.locator('[data-history-message-id]')
+  const before = process.env.CHAT_WINDOW_BASELINE === '1'
+  await expect(rows).toHaveCount(before ? 1000 : 50)
+  console.log(`[history-window] 1000 history messages, ${await rows.count()} mounted on open`)
+  if (before) return
+  const earlier = page.getByRole('button', { name: '加载更早的消息', exact: true })
+  await earlier.scrollIntoViewIfNeeded()
+  const anchor = page.locator('[data-history-message-id="perf-950"]')
+  const top = (await anchor.boundingBox()).y
+  await earlier.click()
+  await expect(rows).toHaveCount(100)
+  await expect.poll(async () => Math.abs((await anchor.boundingBox()).y - top)).toBeLessThan(5)
+  await expect(page.locator('[data-history-message-id="perf-900"]')).toHaveCount(1)
+  await expect(page.locator('[data-history-message-id="perf-899"]')).toHaveCount(0)
+})
+
 test('live answer survives background checkpoint and export, then stop, reload and branch switch', async ({ page }) => {
   await setup(page)
   await controlledReply(page)

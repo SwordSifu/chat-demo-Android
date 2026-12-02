@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { unzipSync } from 'fflate'
 import { readFile } from 'node:fs/promises'
 
 const key = 'fixture-key-not-real'
@@ -33,6 +34,24 @@ async function setup(page, android) {
       return
     }
     window.__attachmentSaves = []
+    const probe = window.__attachmentDecodes = { reads: [], calls: [], maxActive: 0, active: 0 }
+    const get = IDBObjectStore.prototype.get
+    IDBObjectStore.prototype.get = function (id) {
+      if (this.name === 'files') probe.reads.push(id)
+      return get.call(this, id)
+    }
+    const decode = window.createImageBitmap
+    window.createImageBitmap = async function (...args) {
+      const [blob, options] = args
+      if (!(blob instanceof Blob) || !options?.resizeWidth) return decode.apply(this, args)
+      probe.calls.push({ width: options.resizeWidth, height: options.resizeHeight, mime: blob.type })
+      probe.maxActive = Math.max(probe.maxActive, ++probe.active)
+      try {
+        return await decode.apply(this, args)
+      } finally {
+        probe.active--
+      }
+    }
     const bridge = {
       onmessage: null,
       postMessage(raw) {
@@ -69,12 +88,12 @@ async function setup(page, android) {
   await expect(page.getByPlaceholder('请输入消息')).toBeVisible()
 }
 
-async function showFiles(page, draft) {
+async function showFiles(page, draft, { historyFixtures = fixtures, gap = 0 } = {}) {
   if (draft) {
     await page.locator('input[type=file][multiple]:not([accept="image/*"])').setInputFiles(fixtures)
     return
   }
-  await page.evaluate(async ({ files, title, missingName }) => {
+  await page.evaluate(async ({ files, title, missingName, gap }) => {
     const open = indexedDB.open('chat-demo')
     const db = await new Promise((resolve, reject) => {
       open.onsuccess = () => resolve(open.result)
@@ -90,10 +109,19 @@ async function showFiles(page, draft) {
         tx.objectStore('files').put({ id, blob })
         return { id, name, size: blob.size, mimeType, isImage: mimeType.startsWith('image/'), serverId: `remote-${i}` }
       })
-      attachments.push({ id: 'missing', name: missingName, size: 12, mimeType: 'image/png', isImage: true, serverId: null })
-      tx.objectStore('sessions').put({ ...summary, rootMessageId: 'fixture-message', messages: [{
-        id: 'fixture-message', parentId: null, createdAt: now, role: 'user', content: '本机附件', files: attachments,
-      }] })
+      if (!gap) attachments.push({ id: 'missing', name: missingName, size: 12, mimeType: 'image/png', isImage: true, serverId: null })
+      const body = gap ? [
+        { content: '顶部原图', files: attachments.slice(0, 1) },
+        ...Array.from({ length: gap }, (_, i) => ({ content: `测试间隔 ${i}`, files: [] })),
+        { content: '本机附件', files: attachments.slice(1) },
+      ] : [{ content: '本机附件', files: attachments }]
+      const messageId = (index) => `fixture-message-${index}`
+      const messages = body.map((message, i) => ({
+        ...message, id: messageId(i), parentId: i > 0 ? messageId(i - 1) : null,
+        selectedChildId: i + 1 < body.length ? messageId(i + 1) : undefined,
+        createdAt: now + i, role: 'user',
+      }))
+      tx.objectStore('sessions').put({ ...summary, rootMessageId: messageId(0), messages })
       tx.objectStore('sessionSummaries').put({ ...summary, fileIds: attachments.map((attachment) => attachment.id) })
       await new Promise((resolve, reject) => {
         tx.oncomplete = resolve
@@ -103,8 +131,8 @@ async function showFiles(page, draft) {
       db.close()
     }
   }, {
-    files: fixtures.map(({ name, mimeType, buffer }) => ({ name, mimeType, data: buffer.toString('base64') })),
-    title, missingName,
+    files: historyFixtures.map(({ name, mimeType, buffer }) => ({ name, mimeType, data: buffer.toString('base64') })),
+    title, missingName, gap,
   })
   await page.reload()
   const open = page.getByRole('button', { name: '打开边栏', exact: true })
@@ -134,9 +162,12 @@ async function expectBlobMime(page, fixture, mime) {
 
 async function expectNativeSave(page, fixture, mime) {
   const { name, buffer } = fixture
-  await expect.poll(() => page.evaluate((name) => window.__attachmentSaves.find((entry) => entry.name === name && entry.done), name)).toMatchObject({ name, mime, done: true })
+  await expect.poll(() => page.evaluate((name) => {
+    const entry = window.__attachmentSaves.find((item) => item.name === name && item.done)
+    return entry?.mime
+  }, name)).toBe(mime)
   const chunks = await page.evaluate((name) => window.__attachmentSaves.find((entry) => entry.name === name).chunks, name)
-  expect(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk, 'base64')))).toEqual(buffer)
+  expect(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk, 'base64'))).equals(buffer)).toBe(true)
 }
 
 for (const draft of [true, false]) {
@@ -199,3 +230,72 @@ for (const draft of [true, false]) {
     expect(page.context().pages()).toHaveLength(1)
   })
 }
+
+function bmp(name, width, height) {
+  const stride = Math.ceil(width * 3 / 4) * 4
+  const buffer = Buffer.alloc(54 + stride * height, 0)
+  buffer.write('BM')
+  buffer.writeUInt32LE(buffer.length, 2)
+  buffer.writeUInt32LE(54, 10)
+  buffer.writeUInt32LE(40, 14)
+  buffer.writeInt32LE(width, 18)
+  buffer.writeInt32LE(height, 22)
+  buffer.writeUInt16LE(1, 26)
+  buffer.writeUInt16LE(24, 28)
+  buffer.writeUInt32LE(stride * height, 34)
+  buffer[54] = 0xfd
+  return { name, mimeType: 'image/bmp', buffer }
+}
+
+test('Android history admits only visible raster reads, displays compact BMPs and saves the original', async ({ page }) => {
+  const original = bmp('top-original.bmp', 1536, 512)
+  const portrait = bmp('tall.bmp', 128, 1536)
+  const panorama = bmp('wide.bmp', 1536, 128)
+  const oversized = bmp('over-budget.bmp', 9000, 2)
+  await setup(page, true)
+  await showFiles(page, false, { historyFixtures: [original, portrait, panorama, oversized], gap: 36 })
+
+  const intrinsicSize = (image) => image.evaluate((img) => [img.naturalWidth, img.naturalHeight])
+  for (const [file, expected] of [[portrait, [21, 256]], [panorama, [256, 21]]]) {
+    const image = page.getByAltText(file.name, { exact: true })
+    await expect(image).toHaveAttribute('src', /^blob:/)
+    await expect.poll(() => intrinsicSize(image)).toEqual(expected)
+  }
+  await expect(page.getByRole('img', { name: oversized.name, exact: true })).toBeVisible()
+  await expect(page.getByAltText(oversized.name, { exact: true })).toHaveCount(0)
+  await expect(button(page, oversized)).toBeVisible()
+  const bottomProbe = await page.evaluate(() => window.__attachmentDecodes)
+  expect(bottomProbe.reads.sort()).toEqual(['fixture-file-1', 'fixture-file-2', 'fixture-file-3'])
+  expect(bottomProbe.calls).toHaveLength(2)
+  expect(bottomProbe.maxActive).toBe(1)
+  await expect(page.getByAltText(original.name, { exact: true })).toHaveCount(0)
+
+  await page.getByText('顶部原图', { exact: true }).evaluate((el) => el.scrollIntoView({ block: 'center' }))
+  const thumbnail = page.getByAltText(original.name, { exact: true })
+  await expect(thumbnail).toHaveAttribute('src', /^blob:/)
+  await expect.poll(() => intrinsicSize(thumbnail)).toEqual([256, 85])
+  expect(await page.evaluate(() => window.__attachmentDecodes.reads.at(-1))).toBe('fixture-file-0')
+
+  await button(page, original).click()
+  const dialog = page.getByRole('dialog', { name: original.name, exact: true })
+  const full = dialog.getByAltText(original.name, { exact: true })
+  await expect(full).toHaveAttribute('src', /^blob:/)
+  await expect.poll(() => intrinsicSize(full)).toEqual([1536, 512])
+  await dialog.getByRole('button', { name: '下载', exact: true }).click()
+  await expectNativeSave(page, original, 'image/bmp')
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+
+  await page.getByRole('button', { name: '打开边栏', exact: true }).click()
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  await settings.getByRole('tab', { name: '数据管理', exact: true }).click()
+  await settings.getByRole('button', { name: '下载', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => window.__attachmentSaves.find(
+    ({ name, done }) => done && name.endsWith('.zip')
+  )?.mime)).toBe('application/zip')
+  const chunks = await page.evaluate(() => window.__attachmentSaves.find(
+    ({ name, done }) => done && name.endsWith('.zip')
+  ).chunks)
+  const archive = unzipSync(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk, 'base64'))))
+  expect(original.buffer.equals(archive[`chat_sessions/fixture-session_files/fixture-file-0_${original.name}`])).toBe(true)
+})

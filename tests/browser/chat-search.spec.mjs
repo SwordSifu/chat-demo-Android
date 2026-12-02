@@ -178,14 +178,15 @@ test('searches literal title, question and final answer only; no hidden, tool, a
 for (const [layout, width] of [['mobile', 393], ['desktop', 1200]]) {
   test(`locates a cold session's message, not the same message ID in the active session (${layout})`, async ({ page }) => {
     await page.setViewportSize({ width, height: 720 })
-    const archive = updateArchive(historyFixture({ count: 2, turns: 10 }), (change) => {
+    const archive = updateArchive(historyFixture({ count: 2, turns: 40 }), (change) => {
       editSession(change, 1, ({ messages }) => {
         messages[1].fragments[0].content = '合成定位正文'
       })
     })
     await seed(page, 2, archive)
     await page.getByText('合成会话 0', { exact: true }).click()
-    await expect(fromMessage(2, page)).toHaveText(/合成回答 0-0/)
+    await expect(fromMessage(80, page)).toHaveText(/合成回答 0-39/)
+    await expect(fromMessage(2, page)).toHaveCount(0)
     await showSidebar(page)
     await input(page).fill('定位正文')
     await expect(rows(page)).toHaveCount(1)
@@ -198,7 +199,7 @@ for (const [layout, width] of [['mobile', 393], ['desktop', 1200]]) {
     await releaseReads(page)
     await expect(fromMessage(2, page)).toHaveText(/合成定位正文/)
     await expect(fromMessage(2, page)).toBeInViewport()
-    await expect(fromMessage(20, page)).not.toBeInViewport()
+    await expect(fromMessage(80, page)).not.toBeInViewport()
   })
 }
 

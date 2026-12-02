@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -13,7 +14,10 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
+import android.os.Process;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.view.View;
@@ -37,22 +41,28 @@ import androidx.webkit.WebViewAssetLoader;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /** A single system WebView, with no bundled browser, background service or wake lock. */
 public final class MainActivity extends Activity {
-    private static final int CREATE_FILE = 2002;
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
-    private final Map<String, SaveSession> saves = new HashMap<>(); // IO thread only
+    private static final String SAVE_PICKER_CURSOR = "save.pickerCursor";
+    private static final long SAVE_PICKER_TIMEOUT_MS = 600_000L; // Match the WebView saveBegin timeout.
+    private static final long SAVE_IDLE_TIMEOUT_MS = 60_000L; // Allow a bridge command and its cancellation to drain.
+    private static final SaveWriter SAVE_WRITER = new SaveWriter(new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(1)));
+    private final ExecutorService io = Executors.newSingleThreadExecutor(); // Credentials and diagnostics only.
+    private final Handler saveHandler = new Handler(Looper.getMainLooper());
     private final Set<String> activeIds = new HashSet<>(); // UI thread only
     private FrameLayout root;
     private WebView web;
@@ -60,7 +70,9 @@ public final class MainActivity extends Activity {
     private KeyStoreVault vault;
     private volatile boolean destroyed;
     private volatile int pageGeneration;
-    private PendingReply pendingSave;
+    private SavePickerRequests<SaveExport> savePickers;
+    private SaveExport activeSave; // UI thread only; never transfer a reply across Activity instances.
+    private boolean canLaunchSavePicker;
     private AttachmentChooser attachments;
     private PermissionRequest pendingMicrophone;
     private final PermissionLifecycle microphoneLifecycle = new PermissionLifecycle();
@@ -69,6 +81,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        savePickers = state == null || !state.containsKey(SAVE_PICKER_CURSOR) ? new SavePickerRequests<>()
+                : new SavePickerRequests<>(state.getInt(SAVE_PICKER_CURSOR));
         attachments = new AttachmentChooser(this, state, this::trustedCurrentPage);
         try { diagnostics = new NativeDiagnostics(this); }
         catch (RuntimeException ignored) { /* Diagnostics must not prevent normal app startup. */ }
@@ -202,17 +216,17 @@ public final class MainActivity extends Activity {
             return true;
         }
         @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+            abortSave(activeSave, null, null);
             pageGeneration++;
             activeIds.clear();
             cancelUiRequests();
-            io.execute(() -> { for (SaveSession session : saves.values()) session.cancel(); saves.clear(); });
             if (!BridgePolicy.trustedPage(url)) view.stopLoading();
         }
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            abortSave(activeSave, null, null);
             diagnostic(DiagnosticBuffer.Event.RENDERER_GONE, "crashed", detail.didCrash());
             pageGeneration++;
             cancelUiRequests();
-            io.execute(() -> { for (SaveSession session : saves.values()) session.cancel(); saves.clear(); });
             root.removeView(view);
             view.destroy();
             web = null;
@@ -386,6 +400,10 @@ public final class MainActivity extends Activity {
         try {
             String action = string(request, "action");
             if ("saveBegin".equals(action)) { beginSave(request, reply); return; }
+            if ("saveChunk".equals(action) || "saveEnd".equals(action) || "saveCancel".equals(action)) {
+                saveCommand(action, request, reply);
+                return;
+            }
             if ("retainCapturedPhoto".equals(action) || "releaseCapturedPhoto".equals(action)) {
                 String name = string(request, "name");
                 if (request.length() != 3 || !AttachmentPolicy.captureName(name)) {
@@ -447,27 +465,6 @@ public final class MainActivity extends Activity {
                             vault.set(value == JSONObject.NULL ? null : (String) value);
                             reply.success(null); break;
                         }
-                        case "saveChunk": {
-                            String token = string(request, "token");
-                            SaveSession session = save(token);
-                            try { session.append(BridgePolicy.decodeChunk(string(request, "data"))); }
-                            catch (Exception e) { saves.remove(token); session.cancel(); throw e; }
-                            reply.success(null); break;
-                        }
-                        case "saveEnd": {
-                            String token = string(request, "token");
-                            SaveSession session = save(token);
-                            try { session.finish(); }
-                            catch (Exception e) { session.cancel(); throw e; }
-                            finally { saves.remove(token); }
-                            reply.success(null); break;
-                        }
-                        case "saveCancel": {
-                            String token = string(request, "token");
-                            SaveSession session = saves.remove(token);
-                            if (session != null) session.cancel(); // idempotent cleanup
-                            reply.success(null); break;
-                        }
                         default: reply.error("unsupported", "Unsupported bridge action");
                     }
                 } catch (Exception e) { reply.failure("native_error", e); }
@@ -495,60 +492,144 @@ public final class MainActivity extends Activity {
         return text == null || text.isEmpty() ? e.getClass().getSimpleName() : text;
     }
 
-    private SaveSession save(String token) {
-        SaveSession session = saves.get(token);
-        if (session == null) throw new IllegalArgumentException("Unknown or closed save token");
-        return session;
+    private final class SaveExport {
+        final SaveWriter.Lease lease;
+        final int generation;
+        final Runnable timeout = () -> abortSave(this, "save_failed", "Document save timed out");
+        PendingReply pending;
+
+        SaveExport(SaveWriter.Lease lease, PendingReply reply) {
+            this.lease = lease;
+            generation = reply.generation;
+            pending = reply;
+        }
     }
 
     private void beginSave(JSONObject request, PendingReply reply) throws JSONException {
         String name = BridgePolicy.safeName(string(request, "name"));
         String mime = BridgePolicy.mimeType(string(request, "mime"));
-        if (pendingSave != null) { reply.error("busy", "A save picker is already open"); return; }
-        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(mime).putExtra(Intent.EXTRA_TITLE, name)
-                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        pendingSave = reply;
-        try { startActivityForResult(create, CREATE_FILE); }
-        catch (RuntimeException e) { pendingSave = null; reply.failure("unavailable", e); }
+        if (!canLaunchSavePicker || !trustedCurrentPage()) {
+            reply.error("unavailable", "Save picker is unavailable");
+            return;
+        }
+        SaveWriter.Lease lease = activeSave == null ? SAVE_WRITER.reserve() : null;
+        if (lease == null) { reply.error("busy", "A document save is already in progress"); return; }
+        SaveExport save = new SaveExport(lease, reply);
+        activeSave = save;
+        try {
+            Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(mime).putExtra(Intent.EXTRA_TITLE, name)
+                    .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            int code = savePickers.start(save);
+            renewSaveTimeout(save, SAVE_PICKER_TIMEOUT_MS);
+            startActivityForResult(create, code);
+        } catch (RuntimeException e) {
+            abortSave(save, null, null);
+            reply.failure("unavailable", e);
+        }
     }
 
     @Override public void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (attachments.onResult(requestCode, resultCode, data)) return;
-        if (requestCode == CREATE_FILE) {
-            PendingReply reply = pendingSave;
-            pendingSave = null;
-            if (reply == null) return;
-            Uri uri = data == null ? null : data.getData();
-            if (resultCode != RESULT_OK || uri == null) { reply.error("cancelled", "Save cancelled"); return; }
-            if (!attachments.externalContentUri(uri)) { reply.error("invalid_uri", "Document provider must return an external content URI"); return; }
-            io.execute(() -> {
-                if (destroyed || reply.generation != pageGeneration) {
-                    try { DocumentsContract.deleteDocument(getContentResolver(), uri); } catch (Exception ignored) { }
-                    return;
-                }
-                try {
-                    if (saves.size() >= 4) throw new IllegalStateException("Too many open saves");
-                    String token = UUID.randomUUID().toString();
-                    saves.put(token, new SaveSession(getContentResolver(), uri));
-                    reply.success(token);
-                } catch (Exception e) {
-                    try { DocumentsContract.deleteDocument(getContentResolver(), uri); } catch (Exception ignored) { }
-                    reply.failure("save_failed", e);
-                }
-            });
+        SaveExport save = savePickers.take(requestCode);
+        if (save == null || save != activeSave) return; // Stale results have no authority, even to clean up.
+        if (save.generation != pageGeneration || !trustedCurrentPage()) {
+            abortSave(save, null, null);
+            return;
+        }
+        Uri uri = data == null ? null : data.getData();
+        if (resultCode != RESULT_OK || uri == null) {
+            abortSave(save, "cancelled", "Save cancelled");
+            return;
+        }
+        if (!attachments.externalContentUri(uri) || (data.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0) {
+            abortSave(save, "invalid_uri", "Document provider must grant access to an external document");
+            return;
+        }
+        Context app = getApplicationContext();
+        SaveWriter.Lease lease = save.lease;
+        PendingReply reply = save.pending;
+        if (!lease.open(() -> openSaveDocument(app, uri, lease),
+                error -> completeSaveCommand(save, reply, false, lease.token, "save_failed", error))) {
+            abortSave(save, "save_failed", "Document save is unavailable");
         }
     }
 
-    private void cancelUiRequests() {
-        cancelSaveAndMicrophone();
-        attachments.resetPage();
+    private static final class InvalidSaveUriException extends IOException {
+        InvalidSaveUriException() { super("Document provider must grant access to an external document"); }
     }
 
-    private void cancelSaveAndMicrophone() {
-        if (pendingSave != null) { pendingSave.error("cancelled", "Page closed"); pendingSave = null; }
+    private static OutputStream openSaveDocument(Context app, Uri uri, SaveWriter.Lease lease) throws IOException {
+        if (app.checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                != PackageManager.PERMISSION_GRANTED || !DocumentsContract.isDocumentUri(app, uri)) {
+            throw new InvalidSaveUriException();
+        }
+        // A reset may have occurred during the permission checks. A provider operation already
+        // under way cannot be rolled back safely; the writer closes it without publishing a token.
+        if (lease.isCancelled()) return null;
+        return app.getContentResolver().openOutputStream(uri, "wt");
+    }
+
+    private void saveCommand(String action, JSONObject request, PendingReply reply) {
+        String token;
+        try { token = string(request, "token"); }
+        catch (JSONException e) { reply.failure("native_error", e); return; }
+        SaveExport save = activeSave;
+        boolean matches = save != null && save.generation == reply.generation && save.lease.token.equals(token);
+        if ("saveCancel".equals(action)) {
+            if (matches) abortSave(save, "cancelled", "Save cancelled");
+            reply.success(null); // Idempotent; do not cancel a newer transfer for an old token.
+            return;
+        }
+        if (!matches || save.pending != null) {
+            reply.error("native_error", matches ? "A save command is already in progress" : "Unknown or closed save token");
+            return;
+        }
+        boolean end = "saveEnd".equals(action);
+        SaveWriter.Completion done = error -> completeSaveCommand(save, reply, end, null, "native_error", error);
+        save.pending = reply;
+        boolean submitted = end ? save.lease.finish(done)
+                : save.lease.append(() -> BridgePolicy.decodeChunk(string(request, "data")), done);
+        if (!submitted) abortSave(save, "native_error", "Unknown or closed save token");
+    }
+
+    private void completeSaveCommand(SaveExport save, PendingReply reply, boolean end, Object result,
+            String failureCode, Exception error) {
+        runOnUiThread(() -> {
+            if (save != activeSave || save.pending != reply) return;
+            if (save.generation != pageGeneration || !trustedCurrentPage()) {
+                abortSave(save, null, null);
+                return;
+            }
+            save.pending = null;
+            if (end || error != null) abortSave(save, null, null);
+            else renewSaveTimeout(save, SAVE_IDLE_TIMEOUT_MS);
+            if (error instanceof InvalidSaveUriException) reply.error("invalid_uri", error.getMessage());
+            else if (error != null) reply.failure(failureCode, error);
+            else reply.success(result);
+        });
+    }
+
+    private void renewSaveTimeout(SaveExport save, long millis) {
+        saveHandler.removeCallbacks(save.timeout);
+        saveHandler.postDelayed(save.timeout, millis);
+    }
+
+    private void abortSave(SaveExport save, String code, String message) {
+        if (save == null || save != activeSave) return;
+        activeSave = null;
+        savePickers.abandon();
+        saveHandler.removeCallbacks(save.timeout);
+        save.lease.cancel();
+        PendingReply reply = save.pending;
+        save.pending = null;
+        if (reply != null && code != null) reply.error(code, message);
+    }
+
+    private void cancelUiRequests() {
         cancelPendingMicrophone();
+        attachments.resetPage();
     }
 
     private void cancelPendingMicrophone() {
@@ -583,10 +664,12 @@ public final class MainActivity extends Activity {
 
     @Override public void onResume() {
         super.onResume();
+        canLaunchSavePicker = true;
         diagnostic(DiagnosticBuffer.Event.RESUME, "pending", pendingMicrophone != null);
     }
 
     @Override public void onPause() {
+        canLaunchSavePicker = false; // An already-launched picker may still return while paused.
         microphoneLifecycle.pause();
         diagnostic(DiagnosticBuffer.Event.PAUSE, "pending", pendingMicrophone != null);
         super.onPause(); // An Android permission dialog may pause us without actually leaving the app.
@@ -601,16 +684,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
+        canLaunchSavePicker = false; // No new request code beyond this snapshot until resumed.
         super.onSaveInstanceState(out);
+        out.putInt(SAVE_PICKER_CURSOR, savePickers.cursor());
         attachments.saveState(out);
     }
 
     @Override public void onDestroy() {
+        abortSave(activeSave, null, null);
         destroyed = true;
         microphoneLifecycle.stop();
-        cancelSaveAndMicrophone();
+        cancelPendingMicrophone();
         attachments.close();
-        io.execute(() -> { for (SaveSession session : saves.values()) session.cancel(); saves.clear(); });
         io.shutdown();
         if (web != null) {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {

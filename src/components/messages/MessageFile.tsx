@@ -4,7 +4,7 @@ import { useUploads } from '../../services/attachments.js'
 import type { FileAttachment } from '../../services/chat/types.js'
 import { IconPhotoErrorFill20, IconRefreshOutline16 } from '../base/icons.js'
 import { Tooltip } from '../base/Tooltip.js'
-import { AttachmentAction, AttachmentImage } from '../files/AttachmentAction.js'
+import { AttachmentAction, AttachmentImage, AttachmentImageFallback } from '../files/AttachmentAction.js'
 import { FileCard } from '../files/FileCard.js'
 import { useAttachmentView } from '../files/useAttachmentView.js'
 import styles from './MessageFile.module.css'
@@ -34,7 +34,7 @@ export const MessageFile = ({
   onRetry: (() => void) | null
 }) => {
   const t = useTranslate()
-  const { view, image } = useAttachmentView(file.id, file.name)
+  const { view, image, imageRef } = useAttachmentView(file.id, file.name)
   const upload = useUploadState(file)
   const uploading = upload?.status === 'uploading'
   const failed = upload?.status === 'error'
@@ -43,13 +43,17 @@ export const MessageFile = ({
 
   const retry = retryable ? onRetry : null
 
-  if (image && (view === undefined || view?.thumbnail)) {
-    const preview = view?.thumbnail ? <AttachmentImage url={view.thumbnail} name={file.name} /> : null
+  if (image && (view === undefined || view?.thumbnail || view?.action === 'preview')) {
+    const preview = view?.thumbnail ? (
+      <AttachmentImage url={view.thumbnail} name={file.name} />
+    ) : view?.action === 'preview' ? (
+      <AttachmentImageFallback name={file.name} />
+    ) : null
 
     // 上传中：本地原件已在 IndexedDB，先垫在蒙层下显示，避免只有一块灰色占位
     if (uploading) {
       return (
-        <div className={clsx(styles.image, styles.imageThumb)} title={file.name}>
+        <div ref={imageRef} className={clsx(styles.image, styles.imageThumb)} title={file.name}>
           {preview}
           <div className={styles.overlay}>
             <span className={styles.spinner} />
@@ -68,6 +72,7 @@ export const MessageFile = ({
     if (failed && !retry) {
       return (
         <div
+          ref={imageRef}
           className={clsx(styles.image, styles.imageThumb)}
           title={errorText}
           aria-label={errorText}
@@ -88,6 +93,7 @@ export const MessageFile = ({
       return (
         <Tooltip content={retryLabel}>
           <button
+            ref={imageRef}
             type="button"
             className={clsx(styles.image, styles.imageThumb, styles.retryImage)}
             aria-label={retryLabel}
@@ -104,7 +110,7 @@ export const MessageFile = ({
     }
 
     return (
-      <div className={clsx(styles.image, styles.imageThumb)} title={file.name}>
+      <div ref={imageRef} className={clsx(styles.image, styles.imageThumb)} title={file.name}>
         {preview}
         {view ? <AttachmentAction name={file.name} view={view} /> : null}
       </div>

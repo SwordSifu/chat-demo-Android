@@ -29,6 +29,12 @@
   }
 }
 
+.historyLoader {
+  display: flex;
+  justify-content: center;
+  margin-block: 12px;
+}
+
 .column {
   width: calc(var(--message-list-max-width) - 2 * var(--message-list-padding-horizontal));
   max-width: calc(100% - 40px);

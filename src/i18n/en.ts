@@ -73,6 +73,7 @@ export const en = {
   messageSearchSummary: '1 web page',
   messageSearchSummaries: '{count} web pages',
   messageVersions: 'Message versions',
+  loadEarlierMessages: 'Load earlier messages',
   previousVersion: 'Previous version',
   nextVersion: 'Next version',
   searchResult: 'Search results',

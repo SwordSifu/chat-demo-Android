@@ -68,6 +68,7 @@ export const zh = {
   messageSearchSummary: '1 个网页',
   messageSearchSummaries: '{count} 个网页',
   messageVersions: '消息版本',
+  loadEarlierMessages: '加载更早的消息',
   previousVersion: '上一个版本',
   nextVersion: '下一个版本',
   searchResult: '搜索结果',

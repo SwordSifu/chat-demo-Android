@@ -8,12 +8,16 @@ import { Modal } from '../base/Modal.js'
 import { showToast } from '../base/toastState.js'
 import styles from './AttachmentAction.module.css'
 
+export const AttachmentImageFallback = ({ name }: { name: string }) => (
+  <span className={styles.failedImage} role="img" aria-label={name}>
+    <IconPhotoErrorFill20 />
+  </span>
+)
+
 export const AttachmentImage = ({ url, name }: { url: string; name: string }) => {
   const [failedUrl, setFailedUrl] = useState<string>()
   return failedUrl === url ? (
-    <span className={styles.failedImage} role="img" aria-label={name}>
-      <IconPhotoErrorFill20 />
-    </span>
+    <AttachmentImageFallback name={name} />
   ) : (
     <img src={url} alt={name} onError={() => setFailedUrl(url)} />
   )
