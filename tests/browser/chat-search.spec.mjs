@@ -175,6 +175,17 @@ test('searches literal title, question and final answer only; no hidden, tool, a
   await expect(page.locator('main').getByText('合成回答 1-0', { exact: true })).toBeVisible()
 })
 
+test('early search in 1000 rows mounts one page and jumps back to the latest', async ({page}) => {
+  await seed(page, 1, historyFixture({count:1, turns:500}))
+  await input(page).fill('合成回答 0-0')
+  await rows(page).first().getByRole('button').click()
+  await expect(fromMessage(2, page)).toBeInViewport()
+  await expect(page.locator('[data-history-message-id]')).toHaveCount(50)
+  await page.getByRole('button', {name:'回到最新'}).click()
+  await expect(fromMessage(1000, page)).toBeInViewport()
+  await expect(page.locator('[data-history-message-id]')).toHaveCount(50)
+})
+
 for (const [layout, width] of [['mobile', 393], ['desktop', 1200]]) {
   test(`locates a cold session's message, not the same message ID in the active session (${layout})`, async ({ page }) => {
     await page.setViewportSize({ width, height: 720 })

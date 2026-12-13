@@ -31,6 +31,8 @@
 
 .historyLoader {
   display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
   justify-content: center;
   margin-block: 12px;
 }

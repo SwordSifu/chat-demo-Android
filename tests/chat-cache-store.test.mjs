@@ -53,6 +53,7 @@ const hook = registerHooks({
   },
 })
 globalThis.__API_ORIGIN__ = 'https://api.example.test'
+const drafts = await import('../src/services/chat/drafts.ts')
 const store = await import('../src/services/chat/store.ts').finally(() => {
   hook.deregister()
   delete globalThis.__API_ORIGIN__
@@ -62,6 +63,60 @@ const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 const record = (id) => ({ id, title: id, rootMessageId: null, messages: [], createdAt: 1, updatedAt: 1 })
 const details = () => Object.keys(useChatStore.getState().sessionCache).sort()
+
+function draftStorage(t) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const storage = Object.create({
+    getItem(key) { return this[key] ?? null },
+    setItem(key, value) { this[key] = value },
+    removeItem(key) { delete this[key] },
+  })
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage })
+  t.after(() => {
+    drafts.clearAllDrafts()
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else delete globalThis.localStorage
+  })
+  return storage
+}
+
+test('quota failure: a successful chat save retires the stale draft, not before', (t) => {
+  const storage = draftStorage(t)
+  drafts.setDraftText(null, 'old')
+  drafts.flushDrafts()
+  const [key] = Object.keys(storage)
+  Object.getPrototypeOf(storage).setItem = () => { throw new DOMException('full', 'QuotaExceededError') }
+  drafts.setDraftText(null, 'edited')
+  drafts.clearSentDraft(null, 'created')
+  drafts.flushDrafts()
+  assert.equal(JSON.parse(storage[key]).text, 'old')
+  drafts.onDraftCommit('created')()
+  assert.equal(storage.getItem(key), null)
+})
+
+test('late chat save preserves a new identical draft; deletion and replacement cancel delayed writes', (t) => {
+  const storage = draftStorage(t)
+  drafts.setDraftText('a', 'same')
+  drafts.clearSentDraft('a', 'a')
+  const commit = drafts.onDraftCommit('a')
+  drafts.setDraftText('a', 'same')
+  drafts.flushDrafts()
+  commit()
+  drafts.useDrafts.setState({ drafts: new Map() })
+  drafts.restoreDrafts([{ id: 'a' }])
+  assert.equal(drafts.getDraft('a').text, 'same')
+  drafts.setDraftText('a', 'erase me')
+  drafts.clearDraft('a')
+  drafts.flushDrafts()
+  assert.deepEqual(Object.keys(storage), [])
+  drafts.setDraftText(null, 'home')
+  drafts.flushDrafts()
+  drafts.setDraftText('b', 'pending')
+  storage.other = 'keep'
+  drafts.clearAllDrafts()
+  drafts.flushDrafts()
+  assert.deepEqual(Object.keys(storage), ['other'])
+})
 
 test('cache cleanup preserves active, streaming, loaded-but-unsaved, and deleting sessions', async () => {
   const ids = ['active', 'streaming', 'unsaved', 'saved', 'deleting']

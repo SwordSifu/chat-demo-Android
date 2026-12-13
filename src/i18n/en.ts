@@ -81,6 +81,8 @@ export const en = {
   messageSearchSummaries: '{count} web pages',
   messageVersions: 'Message versions',
   loadEarlierMessages: 'Load earlier messages',
+  loadLaterMessages: 'Load later messages',
+  jumpToLatest: 'Jump to latest',
   previousVersion: 'Previous version',
   nextVersion: 'Next version',
   searchResult: 'Search results',

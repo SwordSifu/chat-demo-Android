@@ -45,6 +45,7 @@ import styles from './MessageList.module.css'
 /** 距底部小于该值时视为在底部，流式内容增长时跟随 */
 const STICKY_THRESHOLD = 40
 const HISTORY_PAGE_SIZE = 50
+const MAX_ROWS = HISTORY_PAGE_SIZE * 2
 const findMessageNode = (root: HTMLElement | null, id: string) =>
   root?.querySelector<HTMLElement>(`[data-history-message-id="${CSS.escape(id)}"]`)
 const EMPTY_VERSIONS: MessageVersions = { ids: [], index: -1 }
@@ -71,23 +72,38 @@ export const MessageList = ({
   )
   const messages = useMemo(() => getVisibleMessages(session), [session])
   const latestStart = Math.max(0, messages.length - HISTORY_PAGE_SIZE)
-  const [historyWindow, setHistoryWindow] = useState(() => ({ id: session.id, start: latestStart }))
-  // Preserve loaded rows as new answers arrive; reset the window when changing chats.
-  const start = historyWindow.id === session.id
-    ? Math.min(historyWindow.start, latestStart)
-    : latestStart
-  const prependAnchor = useRef<{ sessionId: string; messageId: string; top: number } | null>(null)
-  if (historyWindow.id !== session.id || historyWindow.start !== start) {
-    setHistoryWindow({ id: session.id, start })
+  const lastMessageId = messages.at(-1)?.id
+  const windowAt = useCallback((start: number, end: number) => ({
+    id: session.id, lastMessageId, start, end,
+  }), [session.id, lastMessageId])
+  const [historyWindow, setHistoryWindow] = useState(() => windowAt(latestStart, messages.length))
+  const { start, end } = historyWindow
+  const pageAnchor = useRef<{ sessionId: string; messageId: string; top: number } | null>(null)
+  const jumpToTail = useRef(false)
+  if (historyWindow.id !== session.id || historyWindow.lastMessageId !== lastMessageId) {
+    // A branch switch should keep its switcher mounted even when the new branch is long.
+    const branch = restoreScrollRef.current
+    const index = branch && historyWindow.id === session.id
+      ? messages.findIndex(message => message.id === branch.messageId) : -1
+    const next = index >= 0 ? Math.max(0, index - HISTORY_PAGE_SIZE) : latestStart
+    setHistoryWindow(windowAt(next, Math.min(next + MAX_ROWS, messages.length)))
   }
-  const revealEarlier = () => {
-    const first = messages[start]
-    const row = first && findMessageNode(scrollRef.current, first.id)
+  const turnPage = (earlier: boolean) => {
+    const anchor = messages[earlier ? start : end - 1]
+    const row = anchor && findMessageNode(scrollRef.current, anchor.id)
     if (row) {
-      prependAnchor.current = { sessionId: session.id, messageId: first.id, top: row.getBoundingClientRect().top }
+      pageAnchor.current = { sessionId: session.id, messageId: anchor.id, top: row.getBoundingClientRect().top }
     }
     stickyRef.current = false
-    setHistoryWindow({ id: session.id, start: Math.max(0, start - HISTORY_PAGE_SIZE) })
+    const nextStart = Math.max(0, start - HISTORY_PAGE_SIZE)
+    const nextEnd = Math.min(messages.length, end + HISTORY_PAGE_SIZE)
+    setHistoryWindow(earlier
+      ? windowAt(nextStart, Math.min(end, nextStart + MAX_ROWS))
+      : windowAt(Math.max(start, nextEnd - MAX_ROWS), nextEnd))
+  }
+  const showLatest = () => {
+    jumpToTail.current = true
+    setHistoryWindow(windowAt(latestStart, messages.length))
   }
   const [previousVersions, setPreviousVersions] = useState(() =>
     buildMessageVersions(session, new Map())
@@ -99,7 +115,6 @@ export const MessageList = ({
   if (versions !== previousVersions) {
     setPreviousVersions(versions)
   }
-  const lastMessageId = messages.at(-1)?.id
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     if (el && stickyRef.current) {
@@ -140,8 +155,13 @@ export const MessageList = ({
   }, [session.id, lastMessageId, scrollToBottom])
 
   useLayoutEffect(() => {
-    const anchor = prependAnchor.current
-    prependAnchor.current = null
+    if (jumpToTail.current) {
+      jumpToTail.current = false
+      stickyRef.current = true
+      scrollToBottom()
+    }
+    const anchor = pageAnchor.current
+    pageAnchor.current = null
     const scroll = scrollRef.current
     if (anchor?.sessionId === session.id && scroll) {
       const row = findMessageNode(scroll, anchor.messageId)
@@ -150,7 +170,7 @@ export const MessageList = ({
         scrollTopRef.current = scroll.scrollTop
       }
     }
-  }, [start, session.id])
+  }, [start, end, session.id, scrollToBottom])
 
   useEffect(closeSearchPanel, [session.id, lastMessageId])
 
@@ -210,9 +230,11 @@ export const MessageList = ({
     const index = messages.findIndex(({ id }) => id === target.messageId)
     const valid = index >= 0 &&
       matchesHistorySearchMessage(messages[index], target.query, streamingReplyId)
-    if (valid && index < start) {
+    if (valid && (index < start || index >= end)) {
       // Render the match and a little preceding context before locating its DOM anchor.
-      setHistoryWindow({ id: session.id, start: Math.max(0, index - 4) })
+      const next = Math.min(latestStart, Math.max(0, index - 4))
+      stickyRef.current = false
+      setHistoryWindow(windowAt(next, next + HISTORY_PAGE_SIZE))
       return
     }
     const scroll = scrollRef.current
@@ -226,7 +248,7 @@ export const MessageList = ({
       showToast({ key: 'historySearchMessageUnavailable', type: 'error' })
     }
     historyNavigation.finish(target)
-  }, [historyNavigation, isMobile, messages, session, start, streamingReplyId])
+  }, [historyNavigation, isMobile, messages, session, start, end, streamingReplyId, windowAt, latestStart])
 
   const lastIndex = messages.length - 1
   const uploadRetryId = getUploadRetryId(messages, streaming)
@@ -237,12 +259,12 @@ export const MessageList = ({
           <div ref={contentRef} className={styles.column}>
             {start > 0 ? (
               <div className={styles.historyLoader}>
-                <Button size="s" variant="outlined" onClick={revealEarlier}>
+                <Button size="s" variant="outlined" onClick={() => turnPage(true)}>
                   {t('loadEarlierMessages')}
                 </Button>
               </div>
             ) : null}
-            {messages.slice(start).map((message, offset) =>
+            {messages.slice(start, end).map((message, offset) =>
               message.role === 'user' ? (
                 <UserMessage
                   key={message.id}
@@ -267,6 +289,14 @@ export const MessageList = ({
                   onSelectVersion={selectVersion}
                 />
               )
+            )}
+            {end < messages.length && (
+              <div className={styles.historyLoader}>
+                <Button size="s" variant="outlined" onClick={() => turnPage(false)}>
+                  {t('loadLaterMessages')}
+                </Button>
+                <Button size="s" variant="outlined" onClick={showLatest}>{t('jumpToLatest')}</Button>
+              </div>
             )}
           </div>
         </div>

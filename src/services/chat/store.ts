@@ -23,8 +23,11 @@ import {
   clearAllDrafts,
   clearDraft,
   clearSentDraft,
+  flushDrafts,
   getDraft,
+  onDraftCommit,
   prepareDraftMessage,
+  restoreDrafts,
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
 import { clearLiveReply, liveRepliesSnapshot, publishLiveReply, withLiveReply } from './liveReply.js'
@@ -220,9 +223,11 @@ const persist = (sessionId: string) => {
     const epoch = historyEpoch
     const files = pendingFiles.get(sessionId)
     const liveReply = liveRepliesSnapshot().get(sessionId)
+    const acknowledge = onDraftCommit(sessionId)
     void db
       .saveSession(withLiveReply(session, liveReply), files)
       .then(() => {
+        acknowledge()
         if (epoch !== historyEpoch || !getSession(sessionId)) {
           return
         }
@@ -260,6 +265,7 @@ export const retrySaveSessions = () => {
 /** 离开前先合并尚未绘制的增量；隐藏期间浏览器可能暂停动画帧。 */
 export const bindChatPersistence = () => {
   const save = () => {
+    flushDrafts()
     if (get().importingHistory) {
       return
     }
@@ -336,6 +342,7 @@ export const initChat = (): Promise<void> => {
     try {
       const summaries = await db.loadSessionSummaries()
       if (epoch === historyEpoch) {
+        restoreDrafts(summaries)
         set({ ready: true, sessions: sortSessions(summaries) })
       }
     } catch (error) {
@@ -691,8 +698,8 @@ export const sendMessage = (targetSessionId: string | null) => {
       ...files.map(({ id, blob, capturedPhoto }) => ({ id, blob, capturedPhoto })),
     ])
   }
+  clearSentDraft(targetSessionId, sessionId)
   persist(sessionId)
-  clearSentDraft(targetSessionId)
   void streamReply(sessionId, reply, { history, question })
   return true
 }
